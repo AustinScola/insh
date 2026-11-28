@@ -2,9 +2,11 @@
 
 use std::cell::Cell;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::tools::Toolbox;
+use crate::tools::{Called, ToolContext, Toolbox};
 
 use ai_client::{
     AiClient, ChatOptions, ChatStream, Chunk, Message, Role, ToolChoice, ToolDefinition, ToolResult,
@@ -23,13 +25,13 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// An engine which keeps asking for tools would otherwise never answer. Once it has used this
 /// many it is asked again without being allowed any more, so that it answers with what it has.
-const MAX_TOOL_ROUNDS: usize = 8;
+const MAX_TOOL_ROUNDS: usize = 100;
 
 /// What goes between the text the engine wrote before using a tool and the text it wrote after.
 const ROUND_SEPARATOR: &str = "\n\n";
 
 /// A piece of a reply.
-#[derive(TypedBuilder)]
+#[derive(Clone, TypedBuilder)]
 pub struct Streamed {
     /// The text which arrived since the last piece.
     #[builder(default)]
@@ -52,6 +54,20 @@ pub struct Streamed {
     /// What went wrong, if anything did.
     #[builder(default)]
     pub error: Option<String>,
+}
+
+/// Takes note of each request a reply takes as it is made, so that everything about a reply is
+/// kept.
+pub trait Record: Send {
+    /// Take note of the reply to a request, along with how many tokens it came to, how many of
+    /// them were thinking, and how long it took.
+    fn round(&self, reply: &Message, tokens: Option<(usize, usize)>, duration: Duration);
+
+    /// Take note of what came of the tools the last request asked for.
+    fn results(&self, called: &[Called]);
+
+    /// Take note that the reply failed.
+    fn failed(&self, error: &str);
 }
 
 /// How a reply which can take several requests to the engine is going.
@@ -83,7 +99,15 @@ pub struct AiStreamer {
     results_tx: Sender<Streamed>,
     /// The tools which the engine can use.
     #[builder(default)]
-    toolbox: Toolbox,
+    toolbox: Arc<Toolbox>,
+    /// What the tools know about the agent using them.
+    context: ToolContext,
+    /// Whether the agent the reply is for has been stopped.
+    #[builder(default)]
+    stopped: Arc<AtomicBool>,
+    /// What takes note of each request the reply takes.
+    #[builder(default)]
+    recorder: Option<Box<dyn Record>>,
     /// Whether nothing is waiting for the reply any more.
     ///
     /// A reply which uses tools can take several requests to the engine and the tools, all of
@@ -94,7 +118,7 @@ pub struct AiStreamer {
 }
 
 impl AiStreamer {
-    /// Stream a reply to a conversation.
+    /// Stream a reply to a conversation, and return the conversation with the reply in it.
     ///
     /// When the engine asks to use tools, they are used and it is asked again with what came of
     /// them, until it answers without asking for any. The text of every one of those requests is
@@ -104,7 +128,7 @@ impl AiStreamer {
         client: AiClient,
         mut messages: Vec<Message>,
         instructions: Option<String>,
-    ) {
+    ) -> Vec<Message> {
         let mut progress: Progress = Progress {
             started: Instant::now(),
             tokens: None,
@@ -113,8 +137,8 @@ impl AiStreamer {
         let tools: Vec<ToolDefinition> = self.toolbox.definitions();
 
         for round in 0..=MAX_TOOL_ROUNDS {
-            if self.abandoned.get() {
-                return;
+            if self.gone() {
+                return messages;
             }
 
             let tool_choice: ToolChoice = match round < MAX_TOOL_ROUNDS {
@@ -128,12 +152,18 @@ impl AiStreamer {
                 .tool_choice(tool_choice)
                 .build();
 
-            let reply: Message = match self.stream(&client, options, &mut progress) {
-                Some(reply) => reply,
-                None => return,
-            };
+            let asked: Instant = Instant::now();
+            let (reply, tokens): (Message, Option<(usize, usize)>) =
+                match self.stream(&client, options, &mut progress) {
+                    Some(streamed) => streamed,
+                    None => return messages,
+                };
+            if let Some(recorder) = &self.recorder {
+                recorder.round(&reply, tokens, asked.elapsed());
+            }
 
             if reply.tool_calls.is_empty() {
+                messages.push(reply);
                 break;
             }
 
@@ -144,10 +174,14 @@ impl AiStreamer {
                     .activity(self.toolbox.activity(&reply.tool_calls))
                     .build(),
             );
-            if self.abandoned.get() {
-                return;
+            if self.gone() {
+                return messages;
             }
-            let results: Vec<ToolResult> = self.toolbox.call_all(&reply.tool_calls);
+            let called: Vec<Called> = self.toolbox.call_all(&reply.tool_calls, &self.context);
+            if let Some(recorder) = &self.recorder {
+                recorder.results(&called);
+            }
+            let results: Vec<ToolResult> = called.into_iter().map(|called| called.result).collect();
 
             messages.push(reply);
             messages.push(
@@ -165,9 +199,16 @@ impl AiStreamer {
                 .done(true)
                 .build(),
         );
+        return messages;
     }
 
-    /// Stream one request's worth of the reply, and return all of it once it is over.
+    /// Return whether nothing is waiting for the reply any more, or the agent has been stopped.
+    fn gone(&self) -> bool {
+        return self.abandoned.get() || self.stopped.load(Ordering::Relaxed);
+    }
+
+    /// Stream one request's worth of the reply, and return all of it once it is over, along with
+    /// how many tokens it came to and how many of them were thinking.
     ///
     /// When it fails, the failure is passed on as the end of the reply and nothing is returned.
     fn stream(
@@ -175,11 +216,12 @@ impl AiStreamer {
         client: &AiClient,
         options: ChatOptions,
         progress: &mut Progress,
-    ) -> Option<Message> {
+    ) -> Option<(Message, Option<(usize, usize)>)> {
         let mut stream: ChatStream = match client.chat(options) {
             Ok(stream) => stream,
             Err(error) => {
                 log::error!("Failed to ask for a reply: {}", error);
+                self.fail(&error.to_string());
                 self.send(
                     Streamed::builder()
                         .tokens(progress.tokens)
@@ -199,7 +241,7 @@ impl AiStreamer {
 
         for chunk in stream.by_ref() {
             // Dropping the stream hangs up on the engine, which stops it writing the rest.
-            if self.abandoned.get() {
+            if self.gone() {
                 return None;
             }
 
@@ -249,6 +291,7 @@ impl AiStreamer {
                     // Whatever arrived before the error is still worth keeping, so it is sent
                     // along with it rather than thrown away.
                     log::error!("Failed to stream a reply: {}", error);
+                    self.fail(&error.to_string());
                     self.send(
                         Streamed::builder()
                             .delta(delta)
@@ -276,7 +319,14 @@ impl AiStreamer {
             );
         }
 
-        return Some(stream.into_reply());
+        return Some((stream.into_reply(), tokens));
+    }
+
+    /// Take note that the reply failed.
+    fn fail(&self, error: &str) {
+        if let Some(recorder) = &self.recorder {
+            recorder.failed(error);
+        }
     }
 
     /// Pass a piece of the reply on, taking note when nothing is waiting for it any more.
@@ -302,7 +352,15 @@ mod tests {
     #[test]
     fn test_a_reply_nobody_is_waiting_for_is_abandoned() {
         let (results_tx, results_rx): (Sender<Streamed>, Receiver<Streamed>) = channel::unbounded();
-        let streamer: AiStreamer = AiStreamer::builder().results_tx(results_tx).build();
+        let streamer: AiStreamer = AiStreamer::builder()
+            .results_tx(results_tx)
+            .context(
+                ToolContext::builder()
+                    .chat_id(1)
+                    .dir(std::path::PathBuf::from("/"))
+                    .build(),
+            )
+            .build();
 
         streamer.send(Streamed::builder().duration(Duration::ZERO).build());
         assert!(!streamer.abandoned.get());

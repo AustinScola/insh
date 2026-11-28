@@ -2,9 +2,10 @@
 
 use super::text::Edit;
 
-use insh_api::{EditorKey, EditorMode, Position};
+use insh_api::{CursorOwner, EditorKey, EditorMode, Position};
 
 use typed_builder::TypedBuilder;
+use uuid::Uuid;
 
 /// One of the cursors in a file being edited.
 ///
@@ -13,6 +14,12 @@ use typed_builder::TypedBuilder;
 /// with its own yanked text.
 #[derive(Debug, Default, TypedBuilder)]
 pub struct Cursor {
+    /// Which cursor it is.
+    #[builder(default)]
+    pub id: Uuid,
+    /// Whose it is.
+    #[builder(default)]
+    pub owner: CursorOwner,
     /// Where it is.
     #[builder(default)]
     pub at: Position,

@@ -175,7 +175,7 @@ impl Args {
 }
 
 /// The command to run.
-#[derive(Subcommand, Clone, Debug)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Browse a directory.
     #[command(alias = "b", display_order = 1)]

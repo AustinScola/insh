@@ -5,8 +5,11 @@ use std::fs::canonicalize;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::buffer::{Asked, Buffer, Scroll};
+use super::editor_call::{CursorChoice, EditorCall, FileEdit, Glance, Opened, TextEdit};
+use super::text::Edit;
 use crate::contexted_request::ContextedRequest;
 use crate::contexted_response::ContextedResponse;
 use crate::disconnected_client::DisconnectedClient;
@@ -14,8 +17,8 @@ use crate::stop::Stop;
 
 use highlighter::Run;
 use insh_api::{
-    EditorClipboardResponseParams, EditorClosedResponseParams, EditorKey, EditorMode, EditorView,
-    EditorViewResponseParams, Position, RequestParams, Response, ResponseParams,
+    CursorOwner, EditorClipboardResponseParams, EditorClosedResponseParams, EditorKey, EditorMode,
+    EditorView, EditorViewResponseParams, Position, RequestParams, Response, ResponseParams,
 };
 use rend::Size;
 
@@ -39,6 +42,26 @@ struct Viewer {
     top: usize,
 }
 
+/// One of Inshie's cursors.
+#[derive(Debug, Clone)]
+struct Inshie {
+    /// The file it is in.
+    path: PathBuf,
+    /// The chat of the agent it is for.
+    agent: i64,
+    /// When keys were last pressed for it.
+    used: Instant,
+}
+
+/// Where to say whenever a person edits a file.
+#[derive(Debug, Clone)]
+struct Subscription {
+    /// The files, which is every file when it is nothing.
+    paths: Option<Vec<PathBuf>>,
+    /// Where to say it.
+    edits_tx: Sender<FileEdit>,
+}
+
 /// Owns every file being edited, and tells the clients moving a cursor in one about it.
 ///
 /// This is where the text of a file is kept rather than in a client, which is what lets more than
@@ -52,6 +75,8 @@ pub struct Editor {
     disconnected_clients_rx: Receiver<DisconnectedClient>,
     /// A sender of responses.
     contexted_responses_tx: Sender<ContextedResponse>,
+    /// A receiver of what tools ask.
+    calls_rx: Receiver<EditorCall>,
     /// A receiver of a stop sentinel.
     stop_rx: Receiver<Stop>,
 
@@ -61,6 +86,12 @@ pub struct Editor {
     /// The client moving each cursor which has one, by which cursor it is.
     #[builder(setter(skip), default)]
     viewers: HashMap<Uuid, Viewer>,
+    /// Inshie's cursors, by which cursor each is.
+    #[builder(setter(skip), default)]
+    inshies: HashMap<Uuid, Inshie>,
+    /// Where to say whenever a person edits a file, by which subscription each is.
+    #[builder(setter(skip), default)]
+    subscriptions: HashMap<Uuid, Subscription>,
 }
 
 impl Editor {
@@ -78,6 +109,14 @@ impl Editor {
                         Ok(request) => self.handle_request(request),
                         Err(error) => {
                             log::error!("Error receiving a request: {}", error);
+                        }
+                    }
+                }
+                recv(self.calls_rx) -> call => {
+                    match call {
+                        Ok(call) => self.handle_call(call),
+                        Err(error) => {
+                            log::error!("Error receiving a call: {}", error);
                         }
                     }
                 }
@@ -144,48 +183,18 @@ impl Editor {
     /// Put a new cursor in the file at the position for the client, opening it if it is not open
     /// already.
     fn edit(&mut self, client: Uuid, request: Uuid, path: &Path, size: Size, at: Position) {
-        // NOTE: The one file can be reached by more than one path, and every cursor in it has to
-        // be in the one buffer for them to be editing the one text.
-        let path: PathBuf = match canonicalize(path) {
+        let path: PathBuf = match self.open(path) {
             Ok(path) => path,
-            // NOTE: A file which does not exist yet is made once it is written, so it is the
-            // directory it goes in which has to be found.
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                match (path.parent().map(canonicalize), path.file_name()) {
-                    (Some(Ok(dir)), Some(name)) => dir.join(name),
-                    (Some(Err(error)), _) if error.kind() == ErrorKind::NotFound => {
-                        self.refuse(request, String::from("Directory does not exist."));
-                        return;
-                    }
-                    _ => {
-                        self.refuse(request, format!("Failed to find the file: {}", error));
-                        return;
-                    }
-                }
-            }
             Err(error) => {
-                self.refuse(request, format!("Failed to find the file: {}", error));
+                self.refuse(request, error);
                 return;
             }
         };
 
-        if !self.buffers.contains_key(&path) {
-            log::info!("Opening {:?} to be edited...", path);
-            match Buffer::open(&path) {
-                Ok(buffer) => {
-                    self.buffers.insert(path.clone(), buffer);
-                }
-                Err(error) => {
-                    self.refuse(request, error.to_string());
-                    return;
-                }
-            }
-        }
-
         let cursor: Uuid = Uuid::new_v4();
         let mut line: usize = 0;
         if let Some(buffer) = self.buffers.get_mut(&path) {
-            buffer.add(cursor, at);
+            buffer.add(cursor, at, CursorOwner::User);
             line = buffer.cursor(&cursor).map_or(0, |cursor| cursor.at.line);
         }
         // NOTE: A cursor which starts somewhere in particular starts in the middle of what is
@@ -200,6 +209,258 @@ impl Editor {
         self.viewers.insert(cursor, viewer);
 
         self.show_all(&path);
+    }
+
+    /// Return where the file is, the one way it can be reached.
+    ///
+    /// NOTE: The one file can be reached by more than one path, and every cursor in it has to be in
+    /// the one buffer for them to be editing the one text.
+    fn locate(path: &Path) -> Result<PathBuf, String> {
+        return match canonicalize(path) {
+            Ok(path) => Ok(path),
+            // NOTE: A file which does not exist yet is made once it is written, so it is the
+            // directory it goes in which has to be found.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match (path.parent().map(canonicalize), path.file_name()) {
+                    (Some(Ok(dir)), Some(name)) => Ok(dir.join(name)),
+                    (Some(Err(error)), _) if error.kind() == ErrorKind::NotFound => {
+                        Err(String::from("Directory does not exist."))
+                    }
+                    _ => Err(format!("Failed to find the file: {}", error)),
+                }
+            }
+            Err(error) => Err(format!("Failed to find the file: {}", error)),
+        };
+    }
+
+    /// Open the file to be edited if it is not open already, and return where it is.
+    fn open(&mut self, path: &Path) -> Result<PathBuf, String> {
+        let path: PathBuf = Self::locate(path)?;
+
+        if !self.buffers.contains_key(&path) {
+            log::info!("Opening {:?} to be edited...", path);
+            let buffer: Buffer = Buffer::open(&path).map_err(|error| error.to_string())?;
+            self.buffers.insert(path.clone(), buffer);
+        }
+
+        return Ok(path);
+    }
+
+    /// Do what a tool asks.
+    fn handle_call(&mut self, call: EditorCall) {
+        match call {
+            EditorCall::Press {
+                agent,
+                path,
+                cursor,
+                keys,
+                reply_tx,
+            } => {
+                let glance: Result<Glance, String> = self.press(agent, &path, cursor, &keys);
+                let _ = reply_tx.send(glance);
+            }
+            EditorCall::Read { path, reply_tx } => {
+                let lines: Option<Vec<String>> = Self::locate(&path)
+                    .ok()
+                    .and_then(|path| self.buffers.get(&path))
+                    .map(|buffer| buffer.text().lines().to_vec());
+                let _ = reply_tx.send(lines);
+            }
+            EditorCall::List { reply_tx } => {
+                let mut opened: Vec<Opened> = self
+                    .buffers
+                    .values()
+                    .map(|buffer| {
+                        let inshies: usize = buffer
+                            .cursors()
+                            .iter()
+                            .filter(|cursor| cursor.owner() == CursorOwner::Inshie)
+                            .count();
+                        Opened::builder()
+                            .path(buffer.path().to_path_buf())
+                            .modified(buffer.modified())
+                            .users(buffer.cursors().len() - inshies)
+                            .inshies(inshies)
+                            .build()
+                    })
+                    .collect();
+                opened.sort_by(|one, other| one.path.cmp(&other.path));
+                let _ = reply_tx.send(opened);
+            }
+            EditorCall::Release { agent } => {
+                let released: Vec<(Uuid, PathBuf)> = self
+                    .inshies
+                    .iter()
+                    .filter(|(_, inshie)| inshie.agent == agent)
+                    .map(|(cursor, inshie)| (*cursor, inshie.path.clone()))
+                    .collect();
+                for (cursor, path) in released {
+                    self.inshies.remove(&cursor);
+                    self.release_cursor(&cursor, &path);
+                    self.show_all(&path);
+                }
+            }
+            EditorCall::Subscribe {
+                subscription,
+                paths,
+                edits_tx,
+            } => {
+                let paths: Option<Vec<PathBuf>> = paths.map(|paths| {
+                    paths
+                        .iter()
+                        .map(|path| Self::locate(path).unwrap_or_else(|_| path.clone()))
+                        .collect()
+                });
+                self.subscriptions
+                    .insert(subscription, Subscription { paths, edits_tx });
+            }
+            EditorCall::Unsubscribe { subscription } => {
+                self.subscriptions.remove(&subscription);
+            }
+        }
+    }
+
+    /// Press keys for one of Inshie's cursors in the file, putting a new one in it when none is
+    /// given, and return what it sees afterwards.
+    fn press(
+        &mut self,
+        agent: i64,
+        path: &Path,
+        cursor: CursorChoice,
+        keys: &[EditorKey],
+    ) -> Result<Glance, String> {
+        let path: PathBuf = self.open(path)?;
+
+        // NOTE: An agent which does not say which of its cursors to use gets the one it used last
+        // in the file, so that its cursors do not pile up in it.
+        let own: Option<Uuid> = match cursor {
+            CursorChoice::Own => self
+                .inshies
+                .iter()
+                .filter(|(_, inshie)| inshie.agent == agent && inshie.path == path)
+                .max_by_key(|(_, inshie)| inshie.used)
+                .map(|(cursor, _)| *cursor),
+            CursorChoice::New => None,
+            CursorChoice::Id(cursor) => match self.inshies.get(&cursor) {
+                Some(inshie) if inshie.path == path => Some(cursor),
+                Some(inshie) => {
+                    return Err(format!("The cursor is in {}.", inshie.path.display()));
+                }
+                None => return Err("There is no cursor by that id.".to_string()),
+            },
+        };
+        let cursor: Uuid = match own {
+            Some(cursor) => cursor,
+            None => {
+                let cursor: Uuid = Uuid::new_v4();
+                if let Some(buffer) = self.buffers.get_mut(&path) {
+                    buffer.add(cursor, Position::default(), CursorOwner::Inshie);
+                }
+                self.inshies.insert(
+                    cursor,
+                    Inshie {
+                        path: path.clone(),
+                        agent,
+                        used: Instant::now(),
+                    },
+                );
+                cursor
+            }
+        };
+        if let Some(inshie) = self.inshies.get_mut(&cursor) {
+            inshie.used = Instant::now();
+        }
+
+        let mut closed: bool = false;
+        for key in keys {
+            let asked: Option<Asked> = match self.buffers.get_mut(&path) {
+                Some(buffer) => buffer.press(&cursor, *key),
+                None => None,
+            };
+            // NOTE: Inshie has no clipboard and nothing to scroll, so only quitting is done.
+            if matches!(asked, Some(Asked::Quit | Asked::Vim(_))) {
+                closed = true;
+                break;
+            }
+        }
+
+        // NOTE: What Inshie edits is never said to anyone subscribed, since what is subscribed to
+        // is what people edit, and an agent watching would otherwise be told of its own edits.
+        if let Some(buffer) = self.buffers.get_mut(&path) {
+            buffer.take_made();
+        }
+        let glance: Option<Glance> = self
+            .buffers
+            .get(&path)
+            .and_then(|buffer| Self::glance(buffer, &cursor, closed));
+        if closed {
+            self.inshies.remove(&cursor);
+            self.drop_cursor(&cursor, &path);
+        }
+        self.show_all(&path);
+
+        return glance.ok_or_else(|| "The cursor is gone.".to_string());
+    }
+
+    /// Say the edits made to the file since they were last said to everyone subscribed to it.
+    fn notify(&mut self, path: &Path) {
+        let made: Vec<(Edit, String)> = match self.buffers.get_mut(path) {
+            Some(buffer) => buffer.take_made(),
+            None => return,
+        };
+        if made.is_empty() {
+            return;
+        }
+        let edits: Vec<TextEdit> = made
+            .into_iter()
+            .map(|(edit, text)| match edit {
+                Edit::Inserted { at, .. } => TextEdit::Inserted { at, text },
+                Edit::Removed { from, .. } => TextEdit::Removed { at: from, text },
+            })
+            .collect();
+
+        // NOTE: A subscription whose agent has gone is let go of.
+        self.subscriptions.retain(|_, subscribed| {
+            let wanted: bool = subscribed
+                .paths
+                .as_ref()
+                .is_none_or(|paths| paths.iter().any(|wanted| wanted == path));
+            if !wanted {
+                return true;
+            }
+            let edit: FileEdit = FileEdit::builder()
+                .path(path.to_path_buf())
+                .edits(edits.clone())
+                .build();
+            subscribed.edits_tx.send(edit).is_ok()
+        });
+    }
+
+    /// Return what the cursor sees of the buffer.
+    fn glance(buffer: &Buffer, cursor: &Uuid, closed: bool) -> Option<Glance> {
+        /// How many lines either side of the cursor are seen.
+        const AROUND: usize = 10;
+
+        let own = buffer.cursor(cursor)?;
+        let line_count: usize = buffer.text().len();
+        let top: usize = own.at.line.saturating_sub(AROUND);
+        let bottom: usize = (own.at.line + AROUND + 1).min(line_count);
+
+        return Some(
+            Glance::builder()
+                .cursor(*cursor)
+                .path(buffer.path().to_path_buf())
+                .closed(closed)
+                .mode(own.mode)
+                .at(own.at)
+                .anchor(own.anchor)
+                .message(own.message.clone())
+                .modified(buffer.modified())
+                .top(top)
+                .lines(buffer.text().lines()[top..bottom].to_vec())
+                .line_count(line_count)
+                .build(),
+        );
     }
 
     /// Do what the client asked of its cursor to the file it is in.
@@ -218,6 +479,7 @@ impl Editor {
             Some(buffer) => act(buffer, cursor),
             None => return,
         };
+        self.notify(&path);
 
         match asked {
             Some(Asked::Clipboard(text)) => {
@@ -298,8 +560,26 @@ impl Editor {
         }
     }
 
-    /// Take the cursor out of the file it is in, closing the file once there are no cursors left
-    /// in it.
+    /// Take one of Inshie's cursors out of the file it is in, closing the file once there are no
+    /// cursors left in it, unless it has changes which have not been written.
+    ///
+    /// NOTE: Those changes are kept for whoever opens the file next, since an agent which stops
+    /// part of the way through has nobody to say that they would be lost to.
+    fn release_cursor(&mut self, cursor: &Uuid, path: &Path) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(path) {
+            Some(buffer) => buffer,
+            None => return,
+        };
+
+        buffer.remove(cursor);
+        if buffer.is_empty() && !buffer.modified() {
+            log::info!("Closing {:?}.", path);
+            self.buffers.remove(path);
+        }
+    }
+
+    /// Take a cursor out of the file it is in, closing the file when that was the last cursor in
+    /// it.
     ///
     /// NOTE: Changes which have not been written are thrown away along with the file.
     fn drop_cursor(&mut self, cursor: &Uuid, path: &Path) {
@@ -420,15 +700,15 @@ mod tests {
     use std::fs::{remove_file, write};
     use std::path::PathBuf;
 
-    use super::Editor;
+    use super::{Buffer, CursorChoice, Editor, EditorCall, FileEdit, TextEdit};
     use crate::contexted_request::ContextedRequest;
     use crate::contexted_response::ContextedResponse;
     use crate::disconnected_client::DisconnectedClient;
     use crate::stop::Stop;
 
     use insh_api::{
-        CloseEditorRequestParams, EditRequestParams, EditorKey, EditorKeyRequestParams, Position,
-        Request, RequestParams, ResponseParams,
+        CloseEditorRequestParams, CursorOwner, EditRequestParams, EditorKey,
+        EditorKeyRequestParams, Position, Request, RequestParams, ResponseParams,
     };
     use rend::Size;
 
@@ -454,6 +734,7 @@ mod tests {
         _txs: (
             Sender<ContextedRequest>,
             Sender<DisconnectedClient>,
+            Sender<EditorCall>,
             Sender<Stop>,
         ),
     }
@@ -469,10 +750,12 @@ mod tests {
             let (disconnected_tx, disconnected_rx) = unbounded();
             let (responses_tx, responses_rx) = unbounded();
             let (stop_tx, stop_rx) = unbounded();
+            let (calls_tx, calls_rx) = unbounded();
             let editor: Editor = Editor::builder()
                 .requests_rx(requests_rx)
                 .disconnected_clients_rx(disconnected_rx)
                 .contexted_responses_tx(responses_tx)
+                .calls_rx(calls_rx)
                 .stop_rx(stop_rx)
                 .build();
 
@@ -480,7 +763,7 @@ mod tests {
                 editor,
                 path,
                 responses_rx: responses_rx,
-                _txs: (requests_tx, disconnected_tx, stop_tx),
+                _txs: (requests_tx, disconnected_tx, calls_tx, stop_tx),
             }
         }
 
@@ -707,5 +990,191 @@ mod tests {
 
         assert!(harness.editor.buffers.is_empty());
         assert!(harness.editor.viewers.is_empty());
+    }
+
+    /// Keys pressed for Inshie go on from where its cursor was, and are written with `:w`.
+    #[test]
+    fn test_inshie_presses_keys_and_writes() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        let keys = |text: &str| {
+            text.chars()
+                .map(EditorKey::Char)
+                .collect::<Vec<EditorKey>>()
+        };
+
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &keys("jx"))
+            .unwrap();
+        assert_eq!(glance.at, Position::new(1, 0));
+        assert!(glance.modified);
+
+        let mut written: Vec<EditorKey> = keys(":w");
+        written.push(EditorKey::Enter);
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Id(glance.cursor), &written)
+            .unwrap();
+        assert!(!glance.modified);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().nth(1),
+            Some("")
+        );
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Inshie's cursor is shown to a client in the same file, as Inshie's.
+    #[test]
+    fn test_a_client_is_shown_inshies_cursor() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        harness.edit(CLIENT);
+
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .unwrap();
+
+        let shown: bool =
+            harness
+                .responses_rx
+                .try_iter()
+                .any(|response| match response.response().params() {
+                    ResponseParams::EditorView(params) => {
+                        params.view().cursors().iter().any(|cursor| {
+                            *cursor.cursor() == glance.cursor
+                                && cursor.owner() == CursorOwner::Inshie
+                        })
+                    }
+                    _ => false,
+                });
+        assert!(shown);
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Releasing Inshie's cursor closes a file which nobody else is in.
+    #[test]
+    fn test_releasing_inshies_cursor_closes_the_file() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .unwrap();
+        assert!(harness.editor.inshies.contains_key(&glance.cursor));
+        harness.editor.handle_call(EditorCall::Release { agent: 1 });
+
+        assert!(harness.editor.buffers.is_empty());
+        assert!(harness.editor.inshies.is_empty());
+
+        remove_file(&path).unwrap();
+    }
+
+    /// An agent which does not say which cursor to use gets the one it used last, rather than
+    /// another.
+    #[test]
+    fn test_inshie_keeps_using_its_cursor() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+
+        let first = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .unwrap();
+        let again = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .unwrap();
+        assert_eq!(again.cursor, first.cursor);
+        assert_eq!(again.at, Position::new(2, 0));
+
+        let new = harness
+            .editor
+            .press(1, &path, CursorChoice::New, &[])
+            .unwrap();
+        assert_ne!(new.cursor, first.cursor);
+        let last = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[])
+            .unwrap();
+        assert_eq!(last.cursor, new.cursor);
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Releasing Inshie's cursor keeps a file open which has changes not written.
+    #[test]
+    fn test_releasing_inshies_cursor_keeps_changes() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+
+        harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')])
+            .unwrap();
+        harness.editor.handle_call(EditorCall::Release { agent: 1 });
+
+        assert!(harness.editor.inshies.is_empty());
+        let buffer: &Buffer = harness.editor.buffers.values().next().unwrap();
+        assert!(buffer.modified());
+
+        remove_file(&path).unwrap();
+    }
+
+    /// A cursor of Inshie's in one file cannot be used in another.
+    #[test]
+    fn test_inshies_cursor_stays_in_its_file() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        let other: PathBuf = std::env::temp_dir().join(format!("inshd-{}", Uuid::new_v4()));
+
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[])
+            .unwrap();
+
+        assert!(harness
+            .editor
+            .press(1, &other, CursorChoice::Id(glance.cursor), &[])
+            .is_err());
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Someone subscribed is told what a person typed, and not what Inshie did.
+    #[test]
+    fn test_people_editing_is_said_to_subscribers() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        let (edits_tx, edits_rx) = unbounded();
+        harness.editor.handle_call(EditorCall::Subscribe {
+            subscription: Uuid::from_u128(3),
+            paths: None,
+            edits_tx,
+        });
+        harness.edit(CLIENT);
+        let cursor: Uuid = *harness.editor.viewers.keys().next().unwrap();
+
+        harness.press(CLIENT, cursor, EditorKey::Char('x'));
+        harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')])
+            .unwrap();
+
+        let edits: Vec<FileEdit> = edits_rx.try_iter().collect();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0].edits,
+            vec![TextEdit::Removed {
+                at: Position::new(0, 0),
+                text: String::from("0"),
+            }]
+        );
+
+        remove_file(&path).unwrap();
     }
 }

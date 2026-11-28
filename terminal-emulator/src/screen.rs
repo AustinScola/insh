@@ -305,6 +305,22 @@ mod screen {
             return text;
         }
 
+        /// Return the text of the last of the rows, counting the ones which scrolled off the top,
+        /// leaving off the blank rows at the bottom.
+        pub fn tail(&self, rows: usize) -> String {
+            let all: usize = self.forgotten + self.scrollback.len() + self.size.rows;
+            let first: usize = all.saturating_sub(rows).max(self.forgotten);
+            let text: String = self.text(
+                Location::builder().row(first).column(0).build(),
+                Location::builder()
+                    .row(all - 1)
+                    .column(self.size.columns.saturating_sub(1))
+                    .build(),
+            );
+
+            return text.trim_end().to_string();
+        }
+
         /// Return where the phrase is next written after the given spot, or before it when it is
         /// being looked for upward, the rows of which are counted from the first row there ever
         /// was.
@@ -1569,6 +1585,23 @@ mod screen {
             );
 
             assert_eq!(text, "a\nb");
+        }
+
+        #[test]
+        fn test_the_tail_takes_in_what_has_scrolled_off() {
+            let mut screen = screen();
+            write(&mut screen, b"a\r\nb\r\nc\r\nd\r\ne");
+
+            assert_eq!(screen.tail(2), "d\ne");
+            assert_eq!(screen.tail(100), "a\nb\nc\nd\ne");
+        }
+
+        #[test]
+        fn test_the_tail_leaves_off_the_blank_rows_at_the_bottom() {
+            let mut screen = screen();
+            write(&mut screen, b"a");
+
+            assert_eq!(screen.tail(100), "a");
         }
 
         #[test]

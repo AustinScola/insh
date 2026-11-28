@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 
 use super::cursor::{Cursor, Operator, Register};
 use super::highlighting::Highlighting;
-use super::history::{Change, History};
+use super::history::{History, Overlapped, Step};
 use super::text::{Edit, Hit, Text};
 
 use highlighter::{Language, Run};
 use human_friendly::Bytes;
-use insh_api::{EditorCursor, EditorKey, EditorMode, Position};
+use insh_api::{CursorOwner, EditorCursor, EditorKey, EditorMode, Position};
 
 use uuid::Uuid;
 
@@ -41,6 +41,8 @@ pub struct Buffer {
     cursors: HashMap<Uuid, Cursor>,
     /// How many cursors have been put in it, which is what keeps them in the order they came.
     order: Vec<Uuid>,
+    /// The edits made since they were last taken, along with the text each put in or took out.
+    made: Vec<(Edit, String)>,
 }
 
 /// What pressing a key asks of whatever is keeping the buffer, which is what it cannot do itself.
@@ -129,6 +131,7 @@ impl Buffer {
                 .build(),
             cursors: HashMap::new(),
             order: Vec::new(),
+            made: Vec::new(),
         });
     }
 
@@ -152,14 +155,20 @@ impl Buffer {
         return self.history.modified();
     }
 
+    /// Return the edits made since they were last taken, along with the text each put in or took
+    /// out, taking them.
+    pub fn take_made(&mut self) -> Vec<(Edit, String)> {
+        return std::mem::take(&mut self.made);
+    }
+
     /// Return whether there are no cursors in it.
     pub fn is_empty(&self) -> bool {
         return self.cursors.is_empty();
     }
 
     /// Put a new cursor in it, as close to the position as one can be.
-    pub fn add(&mut self, id: Uuid, at: Position) {
-        let mut cursor: Cursor = Cursor::builder().build();
+    pub fn add(&mut self, id: Uuid, at: Position, owner: CursorOwner) {
+        let mut cursor: Cursor = Cursor::builder().id(id).owner(owner).build();
         cursor.go(self.text.within(at, cursor.mode));
         self.cursors.insert(id, cursor);
         self.order.push(id);
@@ -205,6 +214,7 @@ impl Buffer {
                 Some(
                     EditorCursor::builder()
                         .cursor(*id)
+                        .owner(cursor.owner)
                         .at(cursor.at)
                         .mode(cursor.mode)
                         .anchor(cursor.anchor)
@@ -409,60 +419,75 @@ impl Buffer {
         cursor.go(Position::new(at.line, end - 1));
     }
 
-    /// Take back the last changes made to the text, by whichever cursor made them.
+    /// Take back the last changes made to the text by the cursor.
     fn undo(&mut self, cursor: &mut Cursor, times: usize) {
         for _ in 0..times {
-            let change: Change = match self.history.undo() {
-                Some(change) => change,
-                None => {
+            let taking: Vec<Step> = match self.history.undo(cursor.id) {
+                Ok(Some(taking)) => taking,
+                Ok(None) => {
                     cursor.message = Some(String::from("Already at the oldest change"));
                     return;
                 }
-            };
-            for step in change.steps.iter().rev() {
-                match step.edit {
-                    Edit::Inserted { at, end } => {
-                        let (removed, edit): (String, Edit) = self.text.remove(at, end);
-                        self.changed(&edit, &removed);
-                    }
-                    Edit::Removed { from, .. } => {
-                        let edit: Edit = self.text.insert(from, &step.text);
-                        self.changed(&edit, &step.text);
-                    }
+                Err(Overlapped) => {
+                    cursor.message = Some(String::from(
+                        "Cannot undo the last change, since it has been edited over",
+                    ));
+                    return;
                 }
+            };
+            let made: Vec<Step> = self.make(&taking);
+            if let Some(step) = made.first() {
+                cursor.go(step.edit.start());
             }
-            if let Some(start) = change.start() {
-                cursor.go(start);
-            }
+            self.history.undid(cursor.id, made);
         }
     }
 
-    /// Make the last changes which were undone again.
+    /// Make the last changes which were undone by the cursor again.
     fn redo(&mut self, cursor: &mut Cursor, times: usize) {
         for _ in 0..times {
-            let change: Change = match self.history.redo() {
-                Some(change) => change,
+            let making: Vec<Step> = match self.history.redo(cursor.id) {
+                Some(making) => making,
                 None => {
                     cursor.message = Some(String::from("Already at the newest change"));
                     return;
                 }
             };
-            for step in &change.steps {
-                match step.edit {
-                    Edit::Inserted { at, .. } => {
-                        let edit: Edit = self.text.insert(at, &step.text);
-                        self.changed(&edit, &step.text);
-                    }
-                    Edit::Removed { from, to } => {
-                        let (removed, edit): (String, Edit) = self.text.remove(from, to);
-                        self.changed(&edit, &removed);
-                    }
+            let made: Vec<Step> = self.make(&making);
+            if let Some(step) = made.first() {
+                cursor.go(step.edit.start());
+            }
+            self.history.redid(cursor.id, made);
+        }
+    }
+
+    /// Make the edits to the text, and return what they were once made.
+    ///
+    /// NOTE: These are not recorded as a change of their own, since they are undoing or redoing
+    /// one.
+    fn make(&mut self, steps: &[Step]) -> Vec<Step> {
+        let mut made: Vec<Step> = Vec::new();
+        for step in steps {
+            match step.edit {
+                Edit::Inserted { at, .. } => {
+                    let edit: Edit = self.text.insert(at, &step.text);
+                    self.changed(&edit, &step.text);
+                    made.push(Step {
+                        edit,
+                        text: step.text.clone(),
+                    });
+                }
+                Edit::Removed { from, to } => {
+                    let (removed, edit): (String, Edit) = self.text.remove(from, to);
+                    self.changed(&edit, &removed);
+                    made.push(Step {
+                        edit,
+                        text: removed,
+                    });
                 }
             }
-            if let Some(start) = change.start() {
-                cursor.go(start);
-            }
         }
+        return made;
     }
 
     /// Delete or yank what the key moves the cursor over, or the lines from the one it is on for
@@ -907,6 +932,7 @@ impl Buffer {
     /// Take note that the text was changed, moving every cursor along with it, given the text
     /// which was put in or taken out.
     fn changed(&mut self, edit: &Edit, text: &str) {
+        self.made.push((*edit, text.to_string()));
         match *edit {
             Edit::Inserted { at, .. } => self.highlighting.edit(self.text.lines(), at, "", text),
             Edit::Removed { from, .. } => self.highlighting.edit(self.text.lines(), from, text, ""),
@@ -1225,7 +1251,7 @@ mod tests {
     use crate::editor::highlighting::Highlighting;
 
     use highlighter::{Language, Run};
-    use insh_api::{EditorKey, EditorMode, Position};
+    use insh_api::{CursorOwner, EditorKey, EditorMode, Position};
 
     use test_case::test_case;
     use uuid::Uuid;
@@ -1268,7 +1294,7 @@ mod tests {
     /// Return the file opened with a cursor in it.
     fn open(scratch: &Scratch) -> Buffer {
         let mut buffer: Buffer = Buffer::open(&scratch.path).unwrap();
-        buffer.add(FIRST, Position::default());
+        buffer.add(FIRST, Position::default(), CursorOwner::User);
         buffer
     }
 
@@ -1481,7 +1507,7 @@ mod tests {
     fn test_a_cursor_moves_along_with_what_another_types_before_it() {
         let scratch: Scratch = Scratch::new("abc\ndef");
         let mut buffer: Buffer = open(&scratch);
-        buffer.add(SECOND, Position::default());
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
         typed(&mut buffer, &SECOND, "jll");
 
         typed(&mut buffer, &FIRST, "ixy");
@@ -1496,7 +1522,7 @@ mod tests {
     fn test_a_cursor_on_a_line_another_deletes_stays_in_the_text() {
         let scratch: Scratch = Scratch::new("ab\ncd");
         let mut buffer: Buffer = open(&scratch);
-        buffer.add(SECOND, Position::default());
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
         typed(&mut buffer, &SECOND, "jl");
 
         typed(&mut buffer, &FIRST, "jVx");
@@ -1509,7 +1535,7 @@ mod tests {
     fn test_a_cursor_on_a_line_another_opens_one_before_moves_down() {
         let scratch: Scratch = Scratch::new("ab\ncd");
         let mut buffer: Buffer = open(&scratch);
-        buffer.add(SECOND, Position::default());
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
         typed(&mut buffer, &SECOND, "l");
 
         typed(&mut buffer, &FIRST, "O");
@@ -1521,24 +1547,51 @@ mod tests {
     }
 
     #[test]
-    fn test_undo_takes_back_the_last_change_whichever_cursor_made_it() {
+    fn test_undo_takes_back_the_last_change_the_cursor_made() {
         let scratch: Scratch = Scratch::new("abc\ndef");
         let mut buffer: Buffer = open(&scratch);
-        buffer.add(SECOND, Position::default());
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
         typed(&mut buffer, &FIRST, "x");
         typed(&mut buffer, &SECOND, "jx");
 
         typed(&mut buffer, &FIRST, "u");
 
-        assert_eq!(text(&buffer), "bc\ndef");
-        assert_eq!(buffer.cursor(&FIRST).unwrap().at, Position::new(1, 0));
+        assert_eq!(text(&buffer), "abc\nef");
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, Position::new(0, 0));
+    }
+
+    #[test]
+    fn test_undo_is_refused_for_a_change_another_cursor_edited_over() {
+        let scratch: Scratch = Scratch::new("abc");
+        let mut buffer: Buffer = open(&scratch);
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
+        typed(&mut buffer, &FIRST, "ixyz\x1b");
+        typed(&mut buffer, &SECOND, "0lx");
+
+        typed(&mut buffer, &FIRST, "u");
+
+        assert_eq!(text(&buffer), "xzabc");
+        assert!(buffer.cursor(&FIRST).unwrap().message.is_some());
+    }
+
+    #[test]
+    fn test_undo_and_redo_of_one_cursor_leave_another_cursors_change() {
+        let scratch: Scratch = Scratch::new("abc\ndef");
+        let mut buffer: Buffer = open(&scratch);
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
+        typed(&mut buffer, &FIRST, "x");
+        typed(&mut buffer, &SECOND, "jx");
+
+        typed(&mut buffer, &FIRST, "u\x12");
+
+        assert_eq!(text(&buffer), "bc\nef");
     }
 
     #[test]
     fn test_typing_is_one_change_until_another_cursor_makes_one() {
         let scratch: Scratch = Scratch::new("abc\ndef");
         let mut buffer: Buffer = open(&scratch);
-        buffer.add(SECOND, Position::default());
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
         typed(&mut buffer, &FIRST, "ix");
         typed(&mut buffer, &SECOND, "jx");
         typed(&mut buffer, &FIRST, "y\x1b");
@@ -1779,7 +1832,7 @@ mod tests {
         let scratch: Scratch = Scratch::new("abc\ndef");
         let mut buffer: Buffer = Buffer::open(&scratch.path).unwrap();
 
-        buffer.add(FIRST, at);
+        buffer.add(FIRST, at, CursorOwner::User);
 
         assert_eq!(buffer.cursor(&FIRST).unwrap().at, expected);
     }

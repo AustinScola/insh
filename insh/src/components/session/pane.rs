@@ -27,7 +27,7 @@ pub use props::Props;
 mod event {
     use std::path::PathBuf;
 
-    use insh_api::{PaneScreen, Response};
+    use insh_api::{PaneComponent, PaneScreen, Response};
     use term::TermEvent;
 
     /// An event which a pane handles.
@@ -47,6 +47,11 @@ mod event {
         ChangeDir {
             /// The directory.
             dir: PathBuf,
+        },
+        /// It is to show one of insh's own components.
+        Show {
+            /// The component.
+            component: PaneComponent,
         },
     }
 }
@@ -101,8 +106,8 @@ mod pane {
     use crate::config::Config;
 
     use insh_api::{
-        FileSortOptions, GetFilesRequestParams, PaneKind, PaneLayout, Position, Request,
-        RequestParams, ResponseParams, VisitDirRequestParams,
+        FileSortOptions, GetFilesRequestParams, PaneComponent, PaneKind, PaneLayout, Position,
+        Request, RequestParams, ResponseParams, VisitDirRequestParams,
     };
     use rend::{Fabric, Location, Size};
     use terminal_emulator::Modes;
@@ -135,6 +140,7 @@ mod pane {
                 Event::Response(response) => self.state.respond(response),
                 Event::TermEvent(term_event) => self.state.term_event(term_event),
                 Event::ChangeDir { dir } => self.state.change_dir(dir),
+                Event::Show { component } => self.state.show(component),
             }
         }
 
@@ -284,7 +290,11 @@ mod pane {
         pub fn of(layout: &PaneLayout, dir: &Path, config: &Config) -> (Self, Vec<Request>) {
             match layout.kind() {
                 PaneKind::Component => {
-                    Self::showing(&Showing::Browser(dir.to_path_buf(), None), layout, config)
+                    let showing: Showing = match layout.component() {
+                        Some(component) => Showing::of(component, dir),
+                        None => Showing::Browser(dir.to_path_buf(), None),
+                    };
+                    Self::showing(&showing, layout, config)
                 }
                 PaneKind::Program => {
                     let props = TerminalProps::builder().layout(layout.clone()).build();
@@ -313,24 +323,30 @@ mod pane {
                         Vec::new(),
                     )
                 }
-                Showing::Finder(dir) => {
+                Showing::Finder(dir, phrase) => {
                     let props = FinderProps::builder()
                         .dir(dir.clone())
                         .size(size)
-                        .phrase(None)
+                        .phrase(phrase.clone())
                         .build();
                     (Self::Finder(Box::new(Finder::new(props))), Vec::new())
                 }
-                Showing::Searcher(dir, replacing) => {
+                Showing::Searcher(dir, replacing, phrase) => {
                     let mut props =
-                        SearcherProps::new(config.clone(), dir.clone(), size, None, None);
+                        SearcherProps::new(config.clone(), dir.clone(), size, phrase.clone(), None);
                     if *replacing {
                         props = props.replacing();
                     }
                     (Self::Searcher(Box::new(Searcher::new(props))), Vec::new())
                 }
-                Showing::Chat(dir) => {
-                    let props = ChatProps::builder().dir(dir.clone()).size(size).build();
+                Showing::Chat(dir, prompt) => {
+                    let props = ChatProps::builder()
+                        .dir(dir.clone())
+                        .size(size)
+                        .prompt(prompt.clone())
+                        .send(prompt.is_some())
+                        .pane(Some(*layout.pane()))
+                        .build();
                     // A chat asks whether there is anything to chat with before anything else.
                     (
                         Self::Chat(Box::new(Chat::new(props))),
@@ -434,15 +450,30 @@ mod pane {
         Browser(PathBuf, Option<PathBuf>),
         /// Naming a file in the given directory, for whatever the given purpose is.
         FileCreator(PathBuf, FileCreatorPurpose),
-        /// Finding files by name in the given directory.
-        Finder(PathBuf),
+        /// Finding files by name in the given directory, starting with the given phrase.
+        Finder(PathBuf, Option<String>),
         /// Searching the files of the given directory for a phrase, or replacing one in them when
-        /// it says so.
-        Searcher(PathBuf, bool),
-        /// Chatting about the given directory.
-        Chat(PathBuf),
+        /// it says so, starting with the given phrase.
+        Searcher(PathBuf, bool, Option<String>),
+        /// Chatting about the given directory, starting by saying the given prompt.
+        Chat(PathBuf, Option<String>),
         /// Editing the given file, starting at the given position when it says so.
         Editor(PathBuf, Option<Position>),
+    }
+
+    impl Showing {
+        /// Return what showing one of insh's own components in a pane in the directory is.
+        pub fn of(component: &PaneComponent, dir: &Path) -> Self {
+            return match component {
+                PaneComponent::Browse => Self::Browser(dir.to_path_buf(), None),
+                PaneComponent::Find { phrase } => Self::Finder(dir.to_path_buf(), phrase.clone()),
+                PaneComponent::Search { phrase } => {
+                    Self::Searcher(dir.to_path_buf(), false, phrase.clone())
+                }
+                PaneComponent::Edit { path, at } => Self::Editor(path.clone(), *at),
+                PaneComponent::Chat { prompt } => Self::Chat(dir.to_path_buf(), prompt.clone()),
+            };
+        }
     }
 
     impl Asked {
@@ -466,15 +497,17 @@ mod pane {
                     Some(Self::Show(Box::new(Showing::FileCreator(dir, purpose))))
                 }
                 BrowserEffect::OpenFinder { dir } => {
-                    Some(Self::Show(Box::new(Showing::Finder(dir))))
+                    Some(Self::Show(Box::new(Showing::Finder(dir, None))))
                 }
-                BrowserEffect::OpenSearcher { dir, replacing } => {
-                    Some(Self::Show(Box::new(Showing::Searcher(dir, replacing))))
-                }
+                BrowserEffect::OpenSearcher { dir, replacing } => Some(Self::Show(Box::new(
+                    Showing::Searcher(dir, replacing, None),
+                ))),
                 BrowserEffect::Request(request) => Some(Self::Request(request)),
                 BrowserEffect::Requests(requests) => Some(Self::Requests(requests)),
                 BrowserEffect::Bell => Some(Self::Bell),
-                BrowserEffect::OpenChat { dir } => Some(Self::Show(Box::new(Showing::Chat(dir)))),
+                BrowserEffect::OpenChat { dir } => {
+                    Some(Self::Show(Box::new(Showing::Chat(dir, None))))
+                }
             }
         }
 
@@ -604,7 +637,9 @@ mod state {
     use crate::components::history::{History, HistorySearcher};
     use crate::config::Config;
 
-    use insh_api::{PaneKind, PaneLayout, PaneScreen, Request, Response, ResponseParams};
+    use insh_api::{
+        PaneComponent, PaneKind, PaneLayout, PaneScreen, Request, Response, ResponseParams,
+    };
     use rend::{Fabric, Location, Size};
     use term::TermEvent;
     use terminal_emulator::Modes;
@@ -999,6 +1034,17 @@ mod state {
             self.asked(Asked::Show(Box::new(Showing::Browser(dir, None))))
         }
 
+        /// Show one of insh's own components in it.
+        pub fn show(&mut self, component: PaneComponent) -> Option<Effect> {
+            // NOTE: A program in it has the pane to itself, so it is left alone.
+            if self.layout.kind() == PaneKind::Program {
+                return None;
+            }
+
+            let showing: Showing = Showing::of(&component, &self.dir);
+            self.asked(Asked::Show(Box::new(showing)))
+        }
+
         /// Do what the terminal event says.
         ///
         /// Nothing is done with it when there is a program in the pane, because what is typed goes
@@ -1050,9 +1096,9 @@ mod state {
                     let dir: PathBuf = match showing.as_ref() {
                         Showing::Browser(dir, _)
                         | Showing::FileCreator(dir, _)
-                        | Showing::Finder(dir)
-                        | Showing::Searcher(dir, _)
-                        | Showing::Chat(dir) => dir.clone(),
+                        | Showing::Finder(dir, _)
+                        | Showing::Searcher(dir, _, _)
+                        | Showing::Chat(dir, _) => dir.clone(),
                         Showing::Editor(path, _) => match path.parent() {
                             Some(dir) => dir.to_path_buf(),
                             None => self.dir.clone(),

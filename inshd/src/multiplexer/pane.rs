@@ -8,8 +8,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-use insh_api::{PaneKind, PaneRow, PaneScreen};
+use insh_api::{PaneComponent, PaneKind, PaneRow, PaneScreen};
 use rend::{Location, Seeking, Size};
 use terminal_emulator::{Parser, Screen, ScreenProps};
 
@@ -79,6 +80,10 @@ pub struct Pane {
     dir: Option<PathBuf>,
     /// What it has been called, which is nothing at all when it goes by its number.
     name: Option<String>,
+    /// The component it was made to show, which is the browser when it is nothing.
+    component: Option<PaneComponent>,
+    /// When what is typed last stopped going to it.
+    unfocused: Option<SystemTime>,
 }
 
 impl Pane {
@@ -144,7 +149,44 @@ impl Pane {
             program: None,
             dir: None,
             name: None,
+            component: None,
+            unfocused: None,
         };
+    }
+
+    /// Return the same, made to show a component.
+    pub fn showing(mut self, component: Option<PaneComponent>) -> Self {
+        self.component = component;
+        return self;
+    }
+
+    /// Return the component it was made to show.
+    pub fn component(&self) -> Option<&PaneComponent> {
+        return self.component.as_ref();
+    }
+
+    /// Take note that it was asked to show a component.
+    pub fn show(&mut self, component: PaneComponent) {
+        self.component = Some(component);
+    }
+
+    /// Return the text of the last of the rows the program in it wrote on, which is nothing at all
+    /// when there is no program in it.
+    pub fn tail(&self, rows: usize) -> Option<String> {
+        return self
+            .program
+            .as_ref()
+            .map(|program| program.screen.tail(rows));
+    }
+
+    /// Return when what is typed last stopped going to it.
+    pub fn unfocused(&self) -> Option<SystemTime> {
+        return self.unfocused;
+    }
+
+    /// Take note that what is typed stopped going to it.
+    pub fn unfocus(&mut self) {
+        self.unfocused = Some(SystemTime::now());
     }
 
     /// Return which pane it is.

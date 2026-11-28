@@ -173,6 +173,7 @@ pub use words::Words;
 /// Contains the [`Command`] enum.
 mod command {
     use super::{Complaint, Words};
+    use crate::args::Command as InshCommand;
     use crate::string::CapitalizeFirstLetterExt;
 
     use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -214,9 +215,19 @@ mod command {
     #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
     pub enum Command {
         /// Split the pane what is typed goes to, side by side.
-        SplitVertically,
+        SplitVertically {
+            /// What the new pane shows, the same way insh is started, which is the browser when it
+            /// is not said.
+            #[command(subcommand)]
+            component: Option<InshCommand>,
+        },
         /// Split the pane what is typed goes to, one above the other.
-        SplitHorizontally,
+        SplitHorizontally {
+            /// What the new pane shows, the same way insh is started, which is the browser when it
+            /// is not said.
+            #[command(subcommand)]
+            component: Option<InshCommand>,
+        },
         /// Split the pane what is typed goes to side by side, and then each of those one above the
         /// other, into a grid of four.
         SplitQuad,
@@ -261,6 +272,20 @@ mod command {
         SwitchPanePrevious,
         /// Swap the pane what is typed goes to with the one after it.
         SwitchPaneNext,
+        /// Swap two panes, each going where the other was.
+        SwapPane {
+            /// One of the panes.
+            one: String,
+            /// The other pane.
+            other: String,
+        },
+        /// Type keys into a pane, written the way vim writes them.
+        SendKeys {
+            /// The pane.
+            pane: String,
+            /// The keys.
+            keys: String,
+        },
         /// Say what the session is called.
         RenameSession {
             /// What to call it, which is asked for when it is not given.
@@ -380,8 +405,13 @@ mod command {
 
         use test_case::test_case;
 
-        #[test_case("split-vertically", Ok(Some(Command::SplitVertically)); "splitting side by side")]
-        #[test_case("split-horizontally", Ok(Some(Command::SplitHorizontally)); "splitting one above the other")]
+        #[test_case("split-vertically", Ok(Some(Command::SplitVertically { component: None })); "splitting side by side")]
+        #[test_case("split-horizontally", Ok(Some(Command::SplitHorizontally { component: None })); "splitting one above the other")]
+        #[test_case("split-vertically c -p 'about this'", Ok(Some(Command::SplitVertically { component: Some(InshCommand::Chat { prompt: Some(String::from("about this")) }) })); "splitting side by side for a chat")]
+        #[test_case("split-horizontally e src/main.rs:42", Ok(Some(Command::SplitHorizontally { component: Some(InshCommand::Edit { browse: false, file_line_column: Some("src/main.rs:42".parse().unwrap()) }) })); "splitting one above the other to edit a file")]
+        #[test_case("split-vertically f", Ok(Some(Command::SplitVertically { component: Some(InshCommand::Find { phrase: None }) })); "splitting side by side to find files")]
+        #[test_case("swap-pane 0 2", Ok(Some(Command::SwapPane { one: String::from("0"), other: String::from("2") })); "swapping two panes")]
+        #[test_case("send-keys 1 'ls<CR>'", Ok(Some(Command::SendKeys { pane: String::from("1"), keys: String::from("ls<CR>") })); "typing into a pane")]
         #[test_case("split-quad", Ok(Some(Command::SplitQuad)); "splitting into a grid")]
         #[test_case("kill-pane", Ok(Some(Command::KillPane { name: None })); "closing a pane")]
         #[test_case("kill-pane 2", Ok(Some(Command::KillPane { name: Some(String::from("2")) })); "closing a pane by its name")]

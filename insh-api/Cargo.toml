@@ -29,3 +29,8 @@ strum = { version = "0.28.0", features = ["derive"] }
 
 # Used for globally unique identifiers.
 uuid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+
+# Used for parameterizing tests.
+test-case = { workspace = true }

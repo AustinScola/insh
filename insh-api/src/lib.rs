@@ -10,29 +10,32 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod editor;
+mod key_notation;
 mod multiplexer;
 
 pub use editor::{
-    CloseEditorRequestParams, EditRequestParams, EditorClipboardResponseParams,
+    CloseEditorRequestParams, CursorOwner, EditRequestParams, EditorClipboardResponseParams,
     EditorClosedResponseParams, EditorCursor, EditorKey, EditorKeyRequestParams, EditorMode,
     EditorView, EditorViewResponseParams, PasteEditorRequestParams, Position,
     ResizeEditorRequestParams,
 };
 
+pub use key_notation::KeyNotation;
 pub use multiplexer::{
     AttachRequestParams, ChangeDirRequestParams, ChangedDirResponseParams, CopyPaneRequestParams,
     CopyPaneResponseParams, DetachRequestParams, DetachedResponseParams, DirScope,
     DragPaneRequestParams, KillPaneRequestParams, KillSessionRequestParams,
     KillWindowRequestParams, Layout, LayoutResponseParams, LineLayout, ListSessionsRequestParams,
-    NewSessionRequestParams, NewWindowRequestParams, PaneExitedResponseParams, PaneKind,
-    PaneLayout, PaneRow, PaneScreen, PaneScreenResponseParams, PaneSummary,
+    NewSessionRequestParams, NewWindowRequestParams, PaneComponent, PaneExitedResponseParams,
+    PaneKind, PaneLayout, PaneRow, PaneScreen, PaneScreenResponseParams, PaneSummary,
     RenamePaneRequestParams, RenameSessionRequestParams, RenameWindowRequestParams,
     ResizeClientRequestParams, RunCommandRequestParams, RunCommandResponseParams,
     RunInPaneRequestParams, ScrollPaneRequestParams, SearchPaneRequestParams,
-    SearchPaneResponseParams, SelectPaneRequestParams, SelectWindowRequestParams, SessionSummary,
-    SessionsResponseParams, SetDirRequestParams, Split, SplitPaneRequestParams,
-    SuggestCommandRequestParams, SuggestCommandResponseParams, SwapPaneRequestParams,
-    SyncPanesRequestParams, Target, Window, WindowSummary, WritePaneRequestParams,
+    SearchPaneResponseParams, SelectPaneRequestParams, SelectWindowRequestParams,
+    SendKeysRequestParams, SessionSummary, SessionsResponseParams, SetDirRequestParams,
+    ShowResponseParams, Split, SplitPaneRequestParams, SuggestCommandRequestParams,
+    SuggestCommandResponseParams, SwapPaneRequestParams, SwapPanesRequestParams,
+    SyncPanesRequestParams, Target, Toward, Window, WindowSummary, WritePaneRequestParams,
     ZoomPaneRequestParams, COMMAND_NAMES,
 };
 
@@ -143,6 +146,10 @@ pub enum RequestParams {
     SearchPane(SearchPaneRequestParams),
     /// Swap a pane with the one before or after it.
     SwapPane(SwapPaneRequestParams),
+    /// Swap two panes.
+    SwapPanes(SwapPanesRequestParams),
+    /// Type keys into a pane.
+    SendKeys(SendKeysRequestParams),
     /// Make a new window.
     NewWindow(NewWindowRequestParams),
     /// Look at another window.
@@ -602,6 +609,9 @@ pub struct ChatRequestParams {
     /// What to say.
     #[builder(setter(into))]
     message: String,
+    /// The pane the chat is in.
+    #[builder(default)]
+    pane: Option<Uuid>,
 }
 
 impl ChatRequestParams {
@@ -618,6 +628,11 @@ impl ChatRequestParams {
     /// Return what to say.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Return the pane the chat is in.
+    pub fn pane(&self) -> Option<&Uuid> {
+        self.pane.as_ref()
     }
 }
 
@@ -766,6 +781,8 @@ pub enum ResponseParams {
     Detached(DetachedResponseParams),
     /// The browser in some of the panes of the session was taken to another directory.
     ChangedDir(ChangedDirResponseParams),
+    /// A pane is to show one of insh's own components.
+    Show(ShowResponseParams),
     /// The sessions there are.
     Sessions(SessionsResponseParams),
     /// The text taken from a pane.

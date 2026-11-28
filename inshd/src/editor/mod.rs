@@ -3,8 +3,10 @@
 mod buffer;
 mod cursor;
 mod editor;
+mod editor_call;
 mod highlighting;
 mod history;
 mod text;
 
 pub use editor::Editor;
+pub use editor_call::{CursorChoice, EditorCall, EditorHandle, FileEdit, Glance, Opened, TextEdit};

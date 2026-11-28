@@ -13,6 +13,9 @@ regex = { workspace = true }
 # Used for walking directories.
 walkdir = { workspace = true }
 
+# Used for walking directories without the files which git ignores.
+ignore = { workspace = true }
+
 # Used for serialization and deserialization of data structures.
 serde = { workspace = true }
 
