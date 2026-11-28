@@ -53,6 +53,7 @@ impl Scheduler {
                 | RequestParams::RenamePane(_)
                 | RequestParams::SetDir(_)
                 | RequestParams::ChangeDir(_)
+                | RequestParams::Dir(_)
                 | RequestParams::ScrollPane(_)
                 | RequestParams::CopyPane(_)
                 | RequestParams::SearchPane(_)

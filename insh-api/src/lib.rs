@@ -23,8 +23,8 @@ pub use editor::{
 pub use key_notation::KeyNotation;
 pub use multiplexer::{
     AttachRequestParams, ChangeDirRequestParams, ChangedDirResponseParams, CopyPaneRequestParams,
-    CopyPaneResponseParams, DetachRequestParams, DetachedResponseParams, DirScope,
-    DragPaneRequestParams, KillPaneRequestParams, KillSessionRequestParams,
+    CopyPaneResponseParams, DetachRequestParams, DetachedResponseParams, DirRequestParams,
+    DirScope, DragPaneRequestParams, KillPaneRequestParams, KillSessionRequestParams,
     KillWindowRequestParams, Layout, LayoutResponseParams, LineLayout, ListSessionsRequestParams,
     NewSessionRequestParams, NewWindowRequestParams, PaneComponent, PaneExitedResponseParams,
     PaneKind, PaneLayout, PaneRow, PaneScreen, PaneScreenResponseParams, PaneSummary,
@@ -138,6 +138,9 @@ pub enum RequestParams {
     SetDir(SetDirRequestParams),
     /// Take the browser in every pane of a window or a session to a directory.
     ChangeDir(ChangeDirRequestParams),
+    /// Set the default starting directory of a window or a session and take the browser in
+    /// every pane of it there, which is setting and changing it at once.
+    Dir(DirRequestParams),
     /// Look back through what has scrolled off the top of a pane.
     ScrollPane(ScrollPaneRequestParams),
     /// Take the text written in a pane from one spot to another.

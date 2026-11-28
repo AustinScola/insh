@@ -323,6 +323,18 @@ mod command {
             /// The directory, which is from the directory of the pane when it is a relative one.
             dir: String,
         },
+        /// Say which directory a new pane starts in and take the browser in every pane
+        /// of the window or session to it, which is `set-dir` and `change-dir` together.
+        Dir {
+            /// Do it for the window, which is what is done when nothing is said.
+            #[arg(short, long, conflicts_with = "session")]
+            window: bool,
+            /// Do it for the session, which goes for every window of it.
+            #[arg(short, long)]
+            session: bool,
+            /// The directory, which is from the directory of the pane when it is a relative one.
+            dir: String,
+        },
         /// Make a new session.
         NewSession {
             /// What to call it, which is a name made up from the ones already taken when there is
@@ -446,6 +458,8 @@ mod command {
         #[test_case("set-dir -s '/tmp/the dir'", Ok(Some(Command::SetDir { window: false, session: true, dir: String::from("/tmp/the dir") })); "a directory for the session, said the short way with a space in it")]
         #[test_case("set-dir", Err(Complaint::saying("The following required arguments were not provided:")); "a directory is asked for but not given")]
         #[test_case("set-dir -w -s /tmp", Err(Complaint::saying("The argument '--window' cannot be used with '--session'")); "both a window and a session")]
+        #[test_case("dir /tmp", Ok(Some(Command::Dir { window: false, session: false, dir: String::from("/tmp") })); "a directory for the window by default, both set and changed")]
+        #[test_case("dir -s /tmp", Ok(Some(Command::Dir { window: false, session: true, dir: String::from("/tmp") })); "a directory for the session, both set and changed")]
         #[test_case("new-session", Ok(Some(Command::NewSession { name: None })); "a session")]
         #[test_case("new-session work", Ok(Some(Command::NewSession { name: Some(String::from("work")) })); "a session with a name")]
         #[test_case("new-session 'the work one'", Ok(Some(Command::NewSession { name: Some(String::from("the work one")) })); "a session with a name with a space in it")]
@@ -549,7 +563,7 @@ mod prompt {
 
     impl Prompt {
         /// The commands which a directory is typed after.
-        const DIR_COMMANDS: [&'static str; 2] = ["set-dir", "change-dir"];
+        const DIR_COMMANDS: [&'static str; 3] = ["set-dir", "change-dir", "dir"];
 
         /// Return whether the response is the answer to the suggestion which was asked for last.
         pub fn is_suggestion(&self, uuid: &Uuid) -> bool {

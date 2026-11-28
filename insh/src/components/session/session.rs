@@ -99,12 +99,12 @@ mod session {
     use crate::typed_path::TypedPath;
 
     use insh_api::{
-        AttachRequestParams, ChangeDirRequestParams, CopyPaneRequestParams, DirScope,
-        DragPaneRequestParams, KeyNotation, KillPaneRequestParams, KillSessionRequestParams,
-        KillWindowRequestParams, ListSessionsRequestParams, NewSessionRequestParams,
-        NewWindowRequestParams, PaneComponent, PaneKind, PaneLayout, Position,
-        RenamePaneRequestParams, RenameSessionRequestParams, RenameWindowRequestParams, Request,
-        RequestParams, ResizeClientRequestParams, Response, ResponseParams,
+        AttachRequestParams, ChangeDirRequestParams, CopyPaneRequestParams, DirRequestParams,
+        DirScope, DragPaneRequestParams, KeyNotation, KillPaneRequestParams,
+        KillSessionRequestParams, KillWindowRequestParams, ListSessionsRequestParams,
+        NewSessionRequestParams, NewWindowRequestParams, PaneComponent, PaneKind, PaneLayout,
+        Position, RenamePaneRequestParams, RenameSessionRequestParams, RenameWindowRequestParams,
+        Request, RequestParams, ResizeClientRequestParams, Response, ResponseParams,
         RunCommandRequestParams, RunInPaneRequestParams, ScrollPaneRequestParams,
         SearchPaneRequestParams, SelectPaneRequestParams, SelectWindowRequestParams,
         SendKeysRequestParams, SetDirRequestParams, Split, SplitPaneRequestParams,
@@ -496,7 +496,10 @@ mod session {
                     // NOTE: This is complained about rather than left to the daemon because only
                     // the client knows what a relative path is from, and it is checked before the
                     // prompt goes so that what was wrong can be said where it was typed.
-                    if let Command::SetDir { dir, .. } | Command::ChangeDir { dir, .. } = &command {
+                    if let Command::SetDir { dir, .. }
+                    | Command::ChangeDir { dir, .. }
+                    | Command::Dir { dir, .. } = &command
+                    {
                         let dir: PathBuf = self.state.typed_dir(dir);
                         if !dir.is_dir() {
                             let message = format!("Not a directory: {}", dir.display());
@@ -1228,6 +1231,15 @@ mod session {
                 ),
                 Command::ChangeDir { session, dir, .. } => RequestParams::ChangeDir(
                     ChangeDirRequestParams::builder()
+                        .scope(match session {
+                            true => DirScope::Session,
+                            false => DirScope::Window,
+                        })
+                        .dir(self.typed_dir(&dir))
+                        .build(),
+                ),
+                Command::Dir { session, dir, .. } => RequestParams::Dir(
+                    DirRequestParams::builder()
                         .scope(match session {
                             true => DirScope::Session,
                             false => DirScope::Window,
@@ -3176,6 +3188,26 @@ mod tests {
                 assert_eq!(params.dir(), &PathBuf::from(dir));
             }
             _ => panic!("Expected the directory to be set."),
+        }
+    }
+
+    #[test_case::test_case("dir /tmp", DirScope::Window; "the window by default")]
+    #[test_case::test_case("dir -s /tmp", DirScope::Session; "the session")]
+    fn test_the_dir_command_sets_and_changes_the_directory_at_once(typed: &str, scope: DirScope) {
+        let mut session: Session = browsing();
+        type_at_prompt(&mut session, typed);
+
+        let requests: Vec<Request> = match press(&mut session, Key::CarriageReturn, KeyMods::NONE) {
+            Some(Effect::Requests(requests)) => requests,
+            _ => panic!("Expected the directory to be set and changed."),
+        };
+
+        match requests.last().unwrap().params() {
+            RequestParams::Dir(params) => {
+                assert_eq!(params.scope(), scope);
+                assert_eq!(params.dir(), &PathBuf::from("/tmp"));
+            }
+            _ => panic!("Expected the directory to be set and changed."),
         }
     }
 
