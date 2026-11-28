@@ -257,6 +257,11 @@ impl Session {
         };
     }
 
+    /// Return the windows.
+    pub fn windows(&self) -> &[Window] {
+        return &self.windows;
+    }
+
     /// Return how many windows it has.
     pub fn window_count(&self) -> usize {
         return self.windows.len();
@@ -483,6 +488,7 @@ impl Session {
                 .get(&zoomed)
                 .map_or(PaneKind::Component, Pane::kind);
             let dir: Option<PathBuf> = self.panes.get(&zoomed).and_then(Pane::dir).cloned();
+            let component = self.panes.get(&zoomed).and_then(Pane::component).cloned();
 
             return vec![PaneLayout::builder()
                 .pane(zoomed)
@@ -491,6 +497,7 @@ impl Session {
                 .kind(kind)
                 .dir(dir)
                 .name(self.pane_name(window, &zoomed))
+                .component(component)
                 .build()];
         }
 
@@ -505,6 +512,11 @@ impl Session {
                     .map_or(PaneKind::Component, Pane::kind);
                 let dir: Option<PathBuf> =
                     self.panes.get(layout.pane()).and_then(Pane::dir).cloned();
+                let component = self
+                    .panes
+                    .get(layout.pane())
+                    .and_then(Pane::component)
+                    .cloned();
 
                 PaneLayout::builder()
                     .pane(*layout.pane())
@@ -513,6 +525,7 @@ impl Session {
                     .kind(kind)
                     .dir(dir)
                     .name(self.pane_name(window, layout.pane()))
+                    .component(component)
                     .build()
             })
             .collect();
@@ -596,6 +609,32 @@ impl Session {
         return self.window_mut().tree_mut().swap(pane, after);
     }
 
+    /// Put each of two panes of the window being looked at where the other one was.
+    pub fn swap_panes(&mut self, one: &Uuid, other: &Uuid) -> bool {
+        let panes: Vec<Uuid> = self.window().tree().panes();
+        if one == other || !panes.contains(one) || !panes.contains(other) {
+            return false;
+        }
+
+        self.window_mut().tree_mut().exchange(one, other);
+        return true;
+    }
+
+    /// Send what is typed to the pane, if it is one of the ones in the window being looked at.
+    pub fn focus(&mut self, pane: Uuid) -> bool {
+        let before: Uuid = self.window().active();
+        if !self.window_mut().select(pane) {
+            return false;
+        }
+
+        if before != pane {
+            if let Some(before) = self.panes.get_mut(&before) {
+                before.unfocus();
+            }
+        }
+        return true;
+    }
+
     /// Split the pane what is typed goes to, putting the new pane beside or below it.
     pub fn split(&mut self, pane: &Uuid, split: Split, new: Pane) -> bool {
         let id: Uuid = new.id();
@@ -605,8 +644,8 @@ impl Session {
             return false;
         }
 
-        self.window_mut().select(id);
         self.add_pane(new);
+        self.focus(id);
         self.fit();
 
         return true;
@@ -631,6 +670,42 @@ mod tests {
         session.add_window(String::from("1"), Pane::empty(Size::new(23, 80)));
 
         return session;
+    }
+
+    #[test]
+    fn test_swapping_two_panes_puts_each_where_the_other_was() {
+        let mut session: Session = session();
+        let first: Uuid = session.active_pane();
+        let second: Pane = Pane::empty(Size::new(23, 40));
+        let second_id: Uuid = second.id();
+        session.split(&first, Split::Beside, second);
+        let before: Vec<Uuid> = session.window().tree().panes();
+
+        assert!(session.swap_panes(&first, &second_id));
+
+        let after: Vec<Uuid> = session.window().tree().panes();
+        assert_eq!(after, before.into_iter().rev().collect::<Vec<Uuid>>());
+    }
+
+    #[test]
+    fn test_a_pane_is_not_swapped_with_itself_or_one_not_there() {
+        let mut session: Session = session();
+        let first: Uuid = session.active_pane();
+
+        assert!(!session.swap_panes(&first, &first));
+        assert!(!session.swap_panes(&first, &Uuid::from_u128(7)));
+    }
+
+    #[test]
+    fn test_focusing_another_pane_takes_note_of_when_the_last_one_was_left() {
+        let mut session: Session = session();
+        let first: Uuid = session.active_pane();
+        let second: Pane = Pane::empty(Size::new(23, 40));
+        let second_id: Uuid = second.id();
+        session.split(&first, Split::Beside, second);
+
+        assert!(session.pane(&first).unwrap().unfocused().is_some());
+        assert!(session.pane(&second_id).unwrap().unfocused().is_none());
     }
 
     #[test]

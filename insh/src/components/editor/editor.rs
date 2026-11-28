@@ -196,7 +196,7 @@ mod state {
 
     use highlighter::Run;
     use insh_api::{
-        CloseEditorRequestParams, EditRequestParams, EditorCursor, EditorKey,
+        CloseEditorRequestParams, CursorOwner, EditRequestParams, EditorCursor, EditorKey,
         EditorKeyRequestParams, EditorMode, EditorView, PasteEditorRequestParams, Position,
         Request, RequestParams, ResizeEditorRequestParams, Response, ResponseParams,
     };
@@ -511,13 +511,23 @@ mod state {
                 true => Color::UnfocusedHighlight,
                 false => Color::OtherCursor,
             };
+            // NOTE: Inshie's cursors are magenta, along with what they select, so that what it
+            // is doing can be watched.
             for cursor in view.cursors() {
                 let own: bool = cursor.cursor() == view.cursor();
+                let inshie: bool = cursor.owner() == CursorOwner::Inshie;
                 if own && cursor.mode().selects() {
-                    self.select(&mut fabric, view, cursor, left);
+                    self.select(&mut fabric, view, cursor, left, Color::Highlight);
                 }
-                if !own {
-                    self.mark(&mut fabric, view, cursor.at(), left, others);
+                if inshie && cursor.mode().selects() {
+                    self.select(&mut fabric, view, cursor, left, Color::InshieSelection);
+                }
+                match (own, inshie) {
+                    (true, _) => {}
+                    (false, true) => {
+                        self.mark(&mut fabric, view, cursor.at(), left, Color::InshieCursor)
+                    }
+                    (false, false) => self.mark(&mut fabric, view, cursor.at(), left, others),
                 }
             }
 
@@ -569,6 +579,7 @@ mod state {
             view: &EditorView,
             cursor: &EditorCursor,
             left: usize,
+            background: Color,
         ) {
             let anchor: Position = cursor.anchor().unwrap_or(cursor.at());
             let (first, last): (Position, Position) =
@@ -609,7 +620,7 @@ mod state {
                     to.saturating_sub(left).min(columns),
                 );
                 if from < to {
-                    fabric.set_background(Some(Color::Highlight.into()), row, from..to);
+                    fabric.set_background(Some(background.into()), row, from..to);
                     fabric.set_color(Some(Color::InvertedText.into()), row, from..to);
                 }
             }

@@ -8,6 +8,8 @@ than one of them show the one session at once.
 */
 use std::path::PathBuf;
 
+use crate::editor::Position;
+
 use rend::{Location, Size};
 use terminal_emulator::{Line, Modes};
 
@@ -31,6 +33,19 @@ pub enum DirScope {
     Window,
     /// The session a client is showing.
     Session,
+}
+
+/// Which way along the screen to go from one pane to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toward {
+    /// To the pane on the left.
+    Left,
+    /// To the pane below.
+    Down,
+    /// To the pane above.
+    Up,
+    /// To the pane on the right.
+    Right,
 }
 
 /// Which session, window or pane a request is about.
@@ -57,6 +72,37 @@ pub enum PaneKind {
     Program,
 }
 
+/// Which of insh's own components a pane shows, and what it shows of it.
+///
+/// These are the same as the commands insh is started with, which is what they are typed as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneComponent {
+    /// Browsing a directory.
+    Browse,
+    /// Finding files by name, starting with a phrase.
+    Find {
+        /// The phrase.
+        phrase: Option<String>,
+    },
+    /// Searching the contents of files, starting with a phrase.
+    Search {
+        /// The phrase.
+        phrase: Option<String>,
+    },
+    /// Editing a file, starting at a position.
+    Edit {
+        /// The file.
+        path: PathBuf,
+        /// The position.
+        at: Option<Position>,
+    },
+    /// Chatting with Inshie, starting by saying something.
+    Chat {
+        /// What to say.
+        prompt: Option<String>,
+    },
+}
+
 /// Where a pane is in the window it is in, and how big it is.
 #[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
 pub struct PaneLayout {
@@ -76,6 +122,9 @@ pub struct PaneLayout {
     /// What it is called.
     #[builder(default, setter(into))]
     name: String,
+    /// The component it was made to show, which is the browser when it is nothing.
+    #[builder(default)]
+    component: Option<PaneComponent>,
 }
 
 impl PaneLayout {
@@ -108,6 +157,11 @@ impl PaneLayout {
     /// Return what it is called.
     pub fn name(&self) -> &str {
         return &self.name;
+    }
+
+    /// Return the component it was made to show.
+    pub fn component(&self) -> Option<&PaneComponent> {
+        return self.component.as_ref();
     }
 }
 
@@ -259,6 +313,45 @@ impl Layout {
     /// Return the directory a new pane of that window starts in, when one has been set.
     pub fn dir(&self) -> Option<&PathBuf> {
         return self.dir.as_ref();
+    }
+
+    /// Return the pane which is the given way from the one what is typed goes to.
+    ///
+    /// Of the panes which are wholly that way, the nearest is taken, and of those the one
+    /// which lines up with this pane the most. Lining up matters more than being near, since
+    /// a pane which is alongside is the one meant even when a nearer one only clips a corner.
+    pub fn pane_toward(&self, toward: Toward) -> Option<Uuid> {
+        let from: &PaneLayout = self.panes.iter().find(|pane| *pane.pane() == self.pane)?;
+
+        let (at, size) = (from.at(), from.size());
+        let (near, far): (usize, usize) = match toward {
+            Toward::Left | Toward::Right => (at.row, at.row + size.rows),
+            Toward::Up | Toward::Down => (at.column, at.column + size.columns),
+        };
+
+        self.panes
+            .iter()
+            .filter(|pane| *pane.pane() != self.pane)
+            .filter_map(|pane| {
+                let (corner, other) = (pane.at(), pane.size());
+
+                let gap: usize = match toward {
+                    Toward::Left => at.column.checked_sub(corner.column + other.columns)?,
+                    Toward::Right => corner.column.checked_sub(at.column + size.columns)?,
+                    Toward::Up => at.row.checked_sub(corner.row + other.rows)?,
+                    Toward::Down => corner.row.checked_sub(at.row + size.rows)?,
+                };
+
+                let (start, end): (usize, usize) = match toward {
+                    Toward::Left | Toward::Right => (corner.row, corner.row + other.rows),
+                    Toward::Up | Toward::Down => (corner.column, corner.column + other.columns),
+                };
+                let overlap: usize = end.min(far).saturating_sub(start.max(near));
+
+                Some((pane, gap, overlap))
+            })
+            .max_by_key(|(_, gap, overlap)| (*overlap, usize::MAX - *gap))
+            .map(|(pane, _, _)| *pane.pane())
     }
 }
 
@@ -533,6 +626,9 @@ pub struct SplitPaneRequestParams {
     /// The directory to run the program of the new pane in.
     #[builder(default)]
     dir: Option<PathBuf>,
+    /// The component for the new pane to show, which is the browser when it is nothing.
+    #[builder(default)]
+    component: Option<PaneComponent>,
 }
 
 impl SplitPaneRequestParams {
@@ -549,6 +645,74 @@ impl SplitPaneRequestParams {
     /// Return the directory to run the program of the new pane in.
     pub fn dir(&self) -> Option<&PathBuf> {
         return self.dir.as_ref();
+    }
+
+    /// Return the component for the new pane to show.
+    pub fn component(&self) -> Option<&PaneComponent> {
+        return self.component.as_ref();
+    }
+}
+
+/// Request parameters for swapping two panes.
+#[derive(Debug, TypedBuilder, Serialize, Deserialize)]
+pub struct SwapPanesRequestParams {
+    /// One of the panes.
+    one: Target,
+    /// The other pane.
+    other: Target,
+}
+
+impl SwapPanesRequestParams {
+    /// Return one of the panes.
+    pub fn one(&self) -> &Target {
+        return &self.one;
+    }
+
+    /// Return the other pane.
+    pub fn other(&self) -> &Target {
+        return &self.other;
+    }
+}
+
+/// Request parameters for typing keys into a pane.
+#[derive(Debug, TypedBuilder, Serialize, Deserialize)]
+pub struct SendKeysRequestParams {
+    /// The pane.
+    pane: Target,
+    /// The bytes the keys send.
+    bytes: Vec<u8>,
+}
+
+impl SendKeysRequestParams {
+    /// Return the pane.
+    pub fn pane(&self) -> &Target {
+        return &self.pane;
+    }
+
+    /// Return the bytes the keys send.
+    pub fn bytes(&self) -> &[u8] {
+        return &self.bytes;
+    }
+}
+
+/// Response parameters for a pane being asked to show one of insh's own components.
+#[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
+pub struct ShowResponseParams {
+    /// The pane.
+    pane: Uuid,
+    /// The component.
+    component: PaneComponent,
+}
+
+impl ShowResponseParams {
+    /// Return the pane.
+    pub fn pane(&self) -> &Uuid {
+        return &self.pane;
+    }
+
+    /// Return the component.
+    pub fn component(&self) -> &PaneComponent {
+        return &self.component;
     }
 }
 
@@ -1024,7 +1188,7 @@ impl ResizeClientRequestParams {
 ///
 /// These are shared so that the daemon, which is what suggests a command, and the client, which is
 /// what works out which one was typed, never disagree about which there are.
-pub const COMMAND_NAMES: [&str; 28] = [
+pub const COMMAND_NAMES: [&str; 30] = [
     "change-dir",
     "change-mode",
     "detach",
@@ -1045,12 +1209,14 @@ pub const COMMAND_NAMES: [&str; 28] = [
     "resize-pane-left",
     "resize-pane-right",
     "resize-pane-up",
+    "send-keys",
     "set-dir",
     "split-horizontally",
     "split-quad",
     "split-vertically",
     "switch-pane-next",
     "switch-pane-previous",
+    "swap-pane",
     "synchronize-panes",
     "toggle-zoom",
 ];

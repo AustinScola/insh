@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 
+use crate::agents::{Agents, AgentsCall, AgentsHandle};
 use crate::client::Client;
 use crate::client_handler_handle::ClientHandlerHandle;
 use crate::client_handler_monitor::ClientHandlerMonitor;
@@ -18,10 +19,10 @@ use crate::conn_handler::ConnHandler;
 use crate::contexted_request::ContextedRequest;
 use crate::contexted_response::ContextedResponse;
 use crate::disconnected_client::DisconnectedClient;
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorCall, EditorHandle};
 use crate::log_forwarder::LogForwarder;
 use crate::log_subscription::LogSubscription;
-use crate::multiplexer::{Multiplexer, Output};
+use crate::multiplexer::{Multiplexer, MultiplexerCall, MultiplexerHandle, Output};
 use crate::paths::INSHD_PID_FILE;
 use crate::request_handler_died::RequestHandlerDied;
 use crate::request_handler_manager::RequestHandlerManager;
@@ -192,12 +193,20 @@ impl Server {
         disconnected_clients_txs.push(multiplexer_disconnected_clients_tx.clone());
         let (multiplexer_stop_tx, multiplexer_stop_rx): (Sender<Stop>, Receiver<Stop>) =
             channel::unbounded();
+        let (multiplexer_calls_tx, multiplexer_calls_rx): (
+            Sender<MultiplexerCall>,
+            Receiver<MultiplexerCall>,
+        ) = channel::unbounded();
+        let multiplexer_handle_for_tools: MultiplexerHandle = MultiplexerHandle::builder()
+            .calls_tx(multiplexer_calls_tx)
+            .build();
         let mut multiplexer = Multiplexer::builder()
             .requests_rx(multiplexer_requests_rx)
             .output_rx(pane_output_rx)
             .output_tx(pane_output_tx)
             .disconnected_clients_rx(multiplexer_disconnected_clients_rx)
             .contexted_responses_tx(contexted_responses_tx.clone())
+            .calls_rx(multiplexer_calls_rx)
             .stop_rx(multiplexer_stop_rx)
             .buffer_size(config.multiplexing().pane().buffer_size())
             .build();
@@ -217,16 +226,42 @@ impl Server {
             Receiver<DisconnectedClient>,
         ) = channel::unbounded();
         disconnected_clients_txs.push(editor_disconnected_clients_tx.clone());
+        let (editor_calls_tx, editor_calls_rx): (Sender<EditorCall>, Receiver<EditorCall>) =
+            channel::unbounded();
+        let editor_handle_for_tools: EditorHandle =
+            EditorHandle::builder().calls_tx(editor_calls_tx).build();
         let (editor_stop_tx, editor_stop_rx): (Sender<Stop>, Receiver<Stop>) = channel::unbounded();
         let mut editor = Editor::builder()
             .requests_rx(editor_requests_rx)
             .disconnected_clients_rx(editor_disconnected_clients_rx)
             .contexted_responses_tx(contexted_responses_tx.clone())
+            .calls_rx(editor_calls_rx)
             .stop_rx(editor_stop_rx)
             .build();
         let editor_handle: JoinHandle<()> = thread::Builder::new()
             .name("editor".to_string())
             .spawn(move || editor.run())
+            .unwrap();
+
+        // Create and spawn an agents thread. The agents thread owns every agent, each of which
+        // replies in a chat of its own for as long as inshd is running.
+        let (agents_calls_tx, agents_calls_rx): (Sender<AgentsCall>, Receiver<AgentsCall>) =
+            channel::unbounded();
+        let agents_handle: AgentsHandle = AgentsHandle::builder().calls_tx(agents_calls_tx).build();
+        let (agents_stop_tx, agents_stop_rx): (Sender<Stop>, Receiver<Stop>) = channel::unbounded();
+        let mut agents: Agents = Agents::builder()
+            .calls_rx(agents_calls_rx)
+            .handle(agents_handle.clone())
+            .stop_rx(agents_stop_rx)
+            .config(config.clone())
+            .editor(editor_handle_for_tools)
+            .multiplexer(multiplexer_handle_for_tools)
+            .db_conn_pool(db_conn_pool.clone())
+            .embedder(embedder.clone())
+            .build();
+        let agents_thread_handle: JoinHandle<()> = thread::Builder::new()
+            .name("agents".to_string())
+            .spawn(move || agents.run())
             .unwrap();
 
         // Create and spawn a request handler manager thread. The request handler manager starts
@@ -259,6 +294,7 @@ impl Server {
             .db_conn_pool(db_conn_pool)
             .db_version(db_version)
             .embedder(embedder)
+            .agents(agents_handle)
             .build();
         let request_handler_manager_handle: JoinHandle<()> = thread::Builder::new()
             .name("request-handler-monitor".to_string())
@@ -350,6 +386,11 @@ impl Server {
 
         log_forwarder_stop_tx.send(Stop::new()).unwrap();
         let _ = log_forwarder_handle.join();
+
+        log::info!("Stopping the agents...");
+        agents_stop_tx.send(Stop::new()).unwrap();
+        let _ = agents_thread_handle.join();
+        log::info!("Agents stopped.");
 
         log::info!("Stopping the multiplexer...");
         multiplexer_stop_tx.send(Stop::new()).unwrap();

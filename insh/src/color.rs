@@ -13,6 +13,10 @@ pub enum Color {
     UnfocusedHighlight,
     /// Someone else's cursor in a file.
     OtherCursor,
+    /// Inshie's cursor in a file.
+    InshieCursor,
+    /// What Inshie's cursor in a file has selected.
+    InshieSelection,
     /// What is written before something which stands out, which stands out a little less.
     LabelHighlight,
     /// Less important text.
@@ -95,6 +99,10 @@ pub struct Theme {
     session_footer_background: AnsiColor,
     /// The background of the footer along the bottom of a session while the mouse is over it.
     session_footer_hover: AnsiColor,
+    /// Inshie's cursor in a file.
+    inshie_cursor: AnsiColor,
+    /// What Inshie's cursor in a file has selected.
+    inshie_selection: AnsiColor,
     /// What code is written on.
     code_background: AnsiColor,
     /// The line drawn between two panes.
@@ -127,6 +135,10 @@ impl Theme {
         // the mouse is over it, rather than a green of insh's own.
         session_footer_background: AnsiColor::Green,
         session_footer_hover: AnsiColor::BrightGreen,
+        // NOTE: Inshie's cursors are the terminal's own bright magenta, and what they select its
+        // magenta, so that they never look like anyone else's.
+        inshie_cursor: AnsiColor::BrightMagenta,
+        inshie_selection: AnsiColor::Magenta,
         code_background: Self::rgb(0, 0, 0),
         // NOTE: The lines between panes are gray, and white while the mouse is over them, so that
         // they stand back from what is in the panes until they are what is being pointed at.
@@ -171,6 +183,8 @@ impl Theme {
             Color::Highlight => self.highlight,
             Color::UnfocusedHighlight => Self::darker(self.inverted_background),
             Color::OtherCursor => Self::darker(self.highlight),
+            Color::InshieCursor => self.inshie_cursor,
+            Color::InshieSelection => self.inshie_selection,
             Color::LabelHighlight => Self::darker(self.highlight),
             Color::GrayedText => self.grayed_text,
             Color::LightGrayedText => self.light_grayed_text,

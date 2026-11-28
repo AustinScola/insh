@@ -6,6 +6,7 @@ The insh daemon.
 #![allow(clippy::module_inception)]
 #![allow(clippy::needless_return)]
 
+mod agents;
 mod ai_streamer;
 mod args;
 mod cache;

@@ -18,6 +18,7 @@ mod helpers;
 mod psql;
 mod schema;
 pub mod search_history;
+pub mod turns;
 
 pub use database::{Database, DbConnPool, StartError};
 pub use psql::{Psql, RunError as PsqlRunError};

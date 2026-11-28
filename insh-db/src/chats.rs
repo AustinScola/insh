@@ -6,6 +6,7 @@ use crate::helpers::{like_contains_pattern, like_prefix_pattern};
 use crate::schema::{chat_messages, chats};
 use crate::DbConnPool;
 
+use chrono::{DateTime, Utc};
 use diesel::dsl::{exists, now};
 use diesel::prelude::*;
 use diesel::result::Error as DieselError;
@@ -20,7 +21,49 @@ pub struct Chat {
     pub title: String,
     /// The directory the chat was started in.
     pub dir: String,
+    /// When the chat was last said something in.
+    pub updated: DateTime<Utc>,
 }
+
+/// Who decided to start a sub chat.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Origin {
+    /// The person asked for it.
+    User,
+    /// Inshie decided to.
+    Inshie,
+}
+
+impl Origin {
+    /// Return how it is recorded.
+    fn as_str(&self) -> &'static str {
+        return match self {
+            Self::User => "user",
+            Self::Inshie => "inshie",
+        };
+    }
+
+    /// Return the origin which is recorded as the text.
+    fn of(text: &str) -> Self {
+        return match text {
+            "user" => Self::User,
+            _ => Self::Inshie,
+        };
+    }
+}
+
+/// A sub chat, along with who decided to start it.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SubChat {
+    /// The chat.
+    pub chat: Chat,
+    /// Who decided to start it.
+    pub origin: Origin,
+}
+
+/// A row of a sub chat: which chat it is, what it is called, the directory it was started in,
+/// when it was last said something in, and who decided to start it.
+type SubChatRow = (i64, String, String, DateTime<Utc>, Option<String>);
 
 /// A message of a chat.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -69,6 +112,90 @@ pub fn create(
     return Ok(id);
 }
 
+/// Start a sub chat of a chat and return which one it is.
+pub fn create_sub(
+    db_conn_pool: &DbConnPool,
+    parent: i64,
+    title: &str,
+    dir: &str,
+    origin: Origin,
+) -> Result<i64, Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    let id: i64 = diesel::insert_into(chats::table)
+        .values((
+            chats::title.eq(title),
+            chats::dir.eq(dir),
+            chats::parent.eq(Some(parent)),
+            chats::origin.eq(Some(origin.as_str())),
+        ))
+        .returning(chats::id)
+        .get_result(&mut connection)?;
+
+    return Ok(id);
+}
+
+/// Return the sub chats of a chat, the oldest first.
+pub fn subs(
+    db_conn_pool: &DbConnPool,
+    parent: i64,
+) -> Result<Vec<SubChat>, Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    let rows: Vec<SubChatRow> = chats::table
+        .select((
+            chats::id,
+            chats::title,
+            chats::dir,
+            chats::updated,
+            chats::origin,
+        ))
+        .filter(chats::parent.eq(Some(parent)))
+        .order(chats::id.asc())
+        .load(&mut connection)?;
+
+    return Ok(rows
+        .into_iter()
+        .map(|(id, title, dir, updated, origin)| SubChat {
+            chat: Chat::from((id, title, dir, updated)),
+            origin: Origin::of(origin.as_deref().unwrap_or_default()),
+        })
+        .collect());
+}
+
+/// Return the chat which a chat is a sub chat of.
+pub fn parent(
+    db_conn_pool: &DbConnPool,
+    chat_id: i64,
+) -> Result<Option<i64>, Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    let parent: Option<i64> = chats::table
+        .select(chats::parent)
+        .filter(chats::id.eq(chat_id))
+        .first(&mut connection)
+        .optional()?
+        .flatten();
+
+    return Ok(parent);
+}
+
+/// Return a chat.
+pub fn get(
+    db_conn_pool: &DbConnPool,
+    chat_id: i64,
+) -> Result<Option<Chat>, Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    let row: Option<(i64, String, String, DateTime<Utc>)> = chats::table
+        .select((chats::id, chats::title, chats::dir, chats::updated))
+        .filter(chats::id.eq(chat_id))
+        .first(&mut connection)
+        .optional()?;
+
+    return Ok(row.map(Chat::from));
+}
+
 /// Return the chats, the ones used most recently first.
 pub fn list(
     db_conn_pool: &DbConnPool,
@@ -76,8 +203,9 @@ pub fn list(
 ) -> Result<Vec<Chat>, Box<dyn Error + Send + Sync>> {
     let mut connection = db_conn_pool.get()?;
 
-    let rows: Vec<(i64, String, String)> = chats::table
-        .select((chats::id, chats::title, chats::dir))
+    let rows: Vec<(i64, String, String, DateTime<Utc>)> = chats::table
+        .select((chats::id, chats::title, chats::dir, chats::updated))
+        .filter(chats::parent.is_null())
         .order(chats::updated.desc())
         .limit(limit)
         .load(&mut connection)?;
@@ -94,8 +222,9 @@ pub fn search_keyword(
 ) -> Result<Vec<Chat>, Box<dyn Error + Send + Sync>> {
     let mut connection = db_conn_pool.get()?;
 
-    let rows: Vec<(i64, String, String)> = chats::table
-        .select((chats::id, chats::title, chats::dir))
+    let rows: Vec<(i64, String, String, DateTime<Utc>)> = chats::table
+        .select((chats::id, chats::title, chats::dir, chats::updated))
+        .filter(chats::parent.is_null())
         .filter(
             chats::title.ilike(like_prefix_pattern(text)).or(exists(
                 chat_messages::table
@@ -126,15 +255,17 @@ pub fn search_semantic(
     let mut connection = db_conn_pool.get()?;
     let vector: Vector = Vector::from(embedding.to_vec());
 
-    let rows: Vec<(i64, String, String, i64, String)> = chat_messages::table
+    let rows: Vec<(i64, String, String, DateTime<Utc>, i64, String)> = chat_messages::table
         .inner_join(chats::table)
         .select((
             chats::id,
             chats::title,
             chats::dir,
+            chats::updated,
             chat_messages::id,
             chat_messages::content,
         ))
+        .filter(chats::parent.is_null())
         .filter(chat_messages::embedding_model.eq(embedding_model))
         // Without this every message comes back, ordered, so a search for something nothing was
         // ever said about still answers with whatever was least unlike it.
@@ -149,8 +280,13 @@ pub fn search_semantic(
 
     return Ok(rows
         .into_iter()
-        .map(|(id, title, dir, message_id, content)| Hit {
-            chat: Chat { id, title, dir },
+        .map(|(id, title, dir, updated, message_id, content)| Hit {
+            chat: Chat {
+                id,
+                title,
+                dir,
+                updated,
+            },
             message_id,
             content,
         })
@@ -282,8 +418,13 @@ pub fn delete(db_conn_pool: &DbConnPool, chat_id: i64) -> Result<(), Box<dyn Err
     return Ok(());
 }
 
-impl From<(i64, String, String)> for Chat {
-    fn from((id, title, dir): (i64, String, String)) -> Self {
-        return Self { id, title, dir };
+impl From<(i64, String, String, DateTime<Utc>)> for Chat {
+    fn from((id, title, dir, updated): (i64, String, String, DateTime<Utc>)) -> Self {
+        return Self {
+            id,
+            title,
+            dir,
+            updated,
+        };
     }
 }

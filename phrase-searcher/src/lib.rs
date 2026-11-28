@@ -10,11 +10,10 @@ use std::path::{Path, PathBuf};
 
 use highlighter::{Highlighter, Kind, Language, Run};
 
+use ignore::{Walk, WalkBuilder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use walkdir::{
-    DirEntry as Entry, Error as WalkerEntryError, IntoIter as Walker, WalkDir as WalkerBuilder,
-};
+use walkdir::{IntoIter as WalkDirIter, WalkDir};
 
 /// How many bytes a file can have for all of it to be parsed to highlight the lines with hits in
 /// it.
@@ -24,8 +23,46 @@ use walkdir::{
 /// instead, which is quicker but can be wrong about a line inside something like a comment.
 const CONTEXT: usize = 1 << 20;
 
+/// Walks the files of a directory.
+enum Walker {
+    /// Every file.
+    Every(WalkDirIter),
+    /// The files which git does not ignore.
+    Unignored(Walk),
+}
+
+impl Walker {
+    /// The directory a repository keeps its history in.
+    const GIT_DIR: &'static str = ".git";
+}
+
+impl Iterator for Walker {
+    type Item = PathBuf;
+
+    fn next(&mut self) -> Option<PathBuf> {
+        // NOTE: A file which cannot be got to is skipped rather than ending the walk.
+        loop {
+            let path: Option<Result<PathBuf, ()>> = match self {
+                Self::Every(walk) => walk
+                    .next()
+                    .map(|entry| entry.map(|entry| entry.into_path()).map_err(|_| ())),
+                Self::Unignored(walk) => walk
+                    .next()
+                    .map(|entry| entry.map(|entry| entry.into_path()).map_err(|_| ())),
+            };
+            match path {
+                None => return None,
+                Some(Ok(path)) => return Some(path),
+                Some(Err(())) => continue,
+            }
+        }
+    }
+}
+
 /// Searches files for a phrase.
 pub struct PhraseSearcher {
+    /// The directory to search.
+    directory: PathBuf,
     /// The phrase to search for.
     phrase: String,
     /// What the names of the files to search must match, which is anything when it is nothing.
@@ -34,18 +71,22 @@ pub struct PhraseSearcher {
     walker: Walker,
     /// Works out which part of each line with a hit is what.
     highlighter: Highlighter,
+    /// Whether to work out which part of each line with a hit is what.
+    highlighted: bool,
 }
 
 impl PhraseSearcher {
     /// Return a new phrase searcher.
     pub fn new(directory: &Path, phrase: &str) -> Self {
         let phrase: String = phrase.to_string();
-        let walker: Walker = WalkerBuilder::new(directory).min_depth(1).into_iter();
+        let walker: Walker = Walker::Every(WalkDir::new(directory).min_depth(1).into_iter());
         Self {
+            directory: directory.to_path_buf(),
             phrase,
             files: None,
             walker,
             highlighter: Highlighter::new(),
+            highlighted: true,
         }
     }
 
@@ -54,6 +95,29 @@ impl PhraseSearcher {
     /// A file whose name does not match is not searched at all, so it is not reported either.
     pub fn only(mut self, files: Regex) -> Self {
         self.files = Some(files);
+        self
+    }
+
+    /// Return the same, but without working out which part of each line with a hit is what, which
+    /// is most of the work of searching a file with a hit in it.
+    pub fn unhighlighted(mut self) -> Self {
+        self.highlighted = false;
+        self
+    }
+
+    /// Return the same, but skipping the files which git ignores, and searching the rest in order
+    /// of their names, directory by directory.
+    ///
+    /// Hidden files are searched along with the rest, the same as without this. The history of a
+    /// repository is not, since nothing in it is anything anyone wrote.
+    pub fn unignored(mut self) -> Self {
+        self.walker = Walker::Unignored(
+            WalkBuilder::new(&self.directory)
+                .hidden(false)
+                .sort_by_file_name(|one, other| one.cmp(other))
+                .filter_entry(|entry| entry.file_name() != Walker::GIT_DIR)
+                .build(),
+        );
         self
     }
 
@@ -112,70 +176,67 @@ impl Iterator for PhraseSearcher {
 
     fn next(&mut self) -> Option<Searched> {
         loop {
-            let entry: Option<Result<Entry, WalkerEntryError>> = self.walker.next();
-
-            match entry {
-                None => {
-                    return None;
-                }
-                Some(entry) => match entry {
-                    Err(_) => continue,
-                    Ok(entry) => {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            continue;
-                        }
-                        if let Some(files) = &self.files {
-                            if !files.is_match(&entry.file_name().to_string_lossy()) {
-                                continue;
-                            }
-                        }
-
-                        let file = match File::open(path) {
-                            Ok(file) => file,
-                            Err(error) => {
-                                log::warn!("Failed to open {:?}: {}", path, error);
-                                return Some(Searched::NoHit);
-                            }
-                        };
-                        let reader = BufReader::new(file);
-
-                        // NOTE: Every line is kept rather than only the ones with hits, since
-                        // what a line is depends on the lines around it.
-                        let mut failed_to_read_line: bool = false;
-                        let mut lines: Vec<String> = Vec::new();
-                        let mut hits: Vec<usize> = Vec::new();
-                        for line in reader.lines() {
-                            let line: String = match line {
-                                Ok(line) => line,
-                                Err(_) => {
-                                    failed_to_read_line = true;
-                                    break;
-                                }
-                            };
-
-                            if line.contains(&self.phrase) {
-                                hits.push(lines.len());
-                            }
-                            lines.push(line);
-                        }
-
-                        if failed_to_read_line || hits.is_empty() {
-                            return Some(Searched::NoHit);
-                        }
-
-                        let runs: Vec<Vec<Run>> = self.highlight(path, &lines, &hits);
-                        let line_hits: Vec<LineHit> = hits
-                            .iter()
-                            .zip(runs)
-                            .map(|(hit, runs)| LineHit::new(hit + 1, &lines[*hit]).with_runs(runs))
-                            .collect();
-
-                        let file_hit = FileHit::new(path, line_hits);
-                        return Some(Searched::Hit(file_hit));
-                    }
-                },
+            let path: PathBuf = self.walker.next()?;
+            let path: &Path = &path;
+            if path.is_dir() {
+                continue;
             }
+            if let Some(files) = &self.files {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if !files.is_match(&name) {
+                    continue;
+                }
+            }
+
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    log::warn!("Failed to open {:?}: {}", path, error);
+                    return Some(Searched::NoHit);
+                }
+            };
+            let reader = BufReader::new(file);
+
+            // NOTE: Every line is kept rather than only the ones with hits, since
+            // what a line is depends on the lines around it.
+            let mut failed_to_read_line: bool = false;
+            let mut lines: Vec<String> = Vec::new();
+            let mut hits: Vec<usize> = Vec::new();
+            for line in reader.lines() {
+                let line: String = match line {
+                    Ok(line) => line,
+                    Err(_) => {
+                        failed_to_read_line = true;
+                        break;
+                    }
+                };
+
+                if line.contains(&self.phrase) {
+                    hits.push(lines.len());
+                }
+                lines.push(line);
+            }
+
+            if failed_to_read_line || hits.is_empty() {
+                return Some(Searched::NoHit);
+            }
+
+            let line_hits: Vec<LineHit> = match self.highlighted {
+                true => {
+                    let runs: Vec<Vec<Run>> = self.highlight(path, &lines, &hits);
+                    hits.iter()
+                        .zip(runs)
+                        .map(|(hit, runs)| LineHit::new(hit + 1, &lines[*hit]).with_runs(runs))
+                        .collect()
+                }
+                false => hits
+                    .iter()
+                    .map(|hit| LineHit::new(hit + 1, &lines[*hit]))
+                    .collect(),
+            };
+
+            let file_hit = FileHit::new(path, line_hits);
+            return Some(Searched::Hit(file_hit));
         }
     }
 }
@@ -339,6 +400,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn test_what_git_ignores_is_skipped_only_when_asked() {
+        let scratch: Scratch = Scratch::with("kept.txt", "needle\n");
+        create_dir_all(scratch.dir.join(".git")).unwrap();
+        write(scratch.dir.join(".gitignore"), "skipped.txt\n").unwrap();
+        write(scratch.dir.join("skipped.txt"), "needle\n").unwrap();
+        let found = |searcher: PhraseSearcher| {
+            let mut names: Vec<String> = searcher
+                .filter_map(|searched| match searched {
+                    Searched::Hit(file_hit) => Some(
+                        file_hit
+                            .path()
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
+                    Searched::NoHit => None,
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(
+            found(PhraseSearcher::new(&scratch.dir, "needle")),
+            vec!["kept.txt", "skipped.txt"]
+        );
+        assert_eq!(
+            found(PhraseSearcher::new(&scratch.dir, "needle").unignored()),
+            vec!["kept.txt"]
+        );
     }
 
     #[test]

@@ -478,7 +478,7 @@ impl Tree {
     ///
     /// NOTE: Every pane is in the arrangement once, so each of them is come across once and there
     /// is no putting one back where it started by going over it twice.
-    fn exchange(&mut self, one: &Uuid, other: &Uuid) {
+    pub fn exchange(&mut self, one: &Uuid, other: &Uuid) {
         match self {
             Self::Pane(pane) if pane == one => *pane = *other,
             Self::Pane(pane) if pane == other => *pane = *one,

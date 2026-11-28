@@ -75,11 +75,24 @@ pub enum EditorKey {
     Backspace,
 }
 
+/// Whose a cursor is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorOwner {
+    /// A person using insh.
+    #[default]
+    User,
+    /// Inshie.
+    Inshie,
+}
+
 /// One of the cursors in a file.
 #[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
 pub struct EditorCursor {
     /// Which cursor it is.
     cursor: Uuid,
+    /// Whose it is.
+    #[builder(default)]
+    owner: CursorOwner,
     /// Where it is.
     at: Position,
     /// What the keys pressed for it do.
@@ -93,6 +106,11 @@ impl EditorCursor {
     /// Return which cursor it is.
     pub fn cursor(&self) -> &Uuid {
         return &self.cursor;
+    }
+
+    /// Return whose it is.
+    pub fn owner(&self) -> CursorOwner {
+        return self.owner;
     }
 
     /// Return where it is.

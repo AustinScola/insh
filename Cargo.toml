@@ -126,7 +126,7 @@ postgresql_commands = "0.22.0"
 postgresql_archive = { version = "0.22.0", default-features = false, features = ["blocking", "theseus", "tls-rustls-ring"] }
 
 # Used as an ORM for the database.
-diesel = { version = "2.3.12", features = ["postgres", "r2d2"] }
+diesel = { version = "2.3.12", features = ["chrono", "postgres", "r2d2", "serde_json"] }
 
 # Used to embed the database migrations in the executable and to run them.
 diesel_migrations = "2.3.2"

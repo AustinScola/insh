@@ -59,23 +59,6 @@ mod effect {
 }
 pub use effect::Effect;
 
-/// Contains the [`Toward`] enum.
-mod toward {
-    /// Which way along the screen to go from one pane to another.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Toward {
-        /// To the pane on the left.
-        Left,
-        /// To the pane below.
-        Down,
-        /// To the pane above.
-        Up,
-        /// To the pane on the right.
-        Right,
-    }
-}
-use toward::Toward;
-
 /// Contains the [`Action`] enum.
 mod action {
     use super::super::prompt::Command;
@@ -107,7 +90,8 @@ mod session {
     use super::super::pane::{Effect as PaneEffect, Event as PaneEvent, Pane, Props as PaneProps};
     use super::super::prompt::{Asking, Command, Effect as PromptEffect, Mode, Prompt};
     use super::super::tree::{Effect as TreeEffect, Tree};
-    use super::{Action, Effect, Event, Props, Toward};
+    use super::{Action, Effect, Event, Props};
+    use crate::args::{Command as InshCommand, FileLineColumn};
     use crate::clipboard::Clipboard;
     use crate::color::Color;
     use crate::components::common::{Footer, FooterInfo, FooterProps, Hover};
@@ -116,14 +100,15 @@ mod session {
 
     use insh_api::{
         AttachRequestParams, ChangeDirRequestParams, CopyPaneRequestParams, DirScope,
-        DragPaneRequestParams, KillPaneRequestParams, KillSessionRequestParams,
+        DragPaneRequestParams, KeyNotation, KillPaneRequestParams, KillSessionRequestParams,
         KillWindowRequestParams, ListSessionsRequestParams, NewSessionRequestParams,
-        NewWindowRequestParams, PaneKind, PaneLayout, RenamePaneRequestParams,
-        RenameSessionRequestParams, RenameWindowRequestParams, Request, RequestParams,
-        ResizeClientRequestParams, Response, ResponseParams, RunCommandRequestParams,
-        RunInPaneRequestParams, ScrollPaneRequestParams, SearchPaneRequestParams,
-        SelectPaneRequestParams, SelectWindowRequestParams, SetDirRequestParams, Split,
-        SplitPaneRequestParams, SwapPaneRequestParams, SyncPanesRequestParams, Target,
+        NewWindowRequestParams, PaneComponent, PaneKind, PaneLayout, Position,
+        RenamePaneRequestParams, RenameSessionRequestParams, RenameWindowRequestParams, Request,
+        RequestParams, ResizeClientRequestParams, Response, ResponseParams,
+        RunCommandRequestParams, RunInPaneRequestParams, ScrollPaneRequestParams,
+        SearchPaneRequestParams, SelectPaneRequestParams, SelectWindowRequestParams,
+        SendKeysRequestParams, SetDirRequestParams, Split, SplitPaneRequestParams,
+        SwapPaneRequestParams, SwapPanesRequestParams, SyncPanesRequestParams, Target, Toward,
         WritePaneRequestParams, ZoomPaneRequestParams,
     };
     use rend::{Cell, Fabric, Location, Seeking, Size};
@@ -704,6 +689,12 @@ mod session {
                 ResponseParams::ChangedDir(params) => {
                     self.state.changed_dir(params.panes(), params.dir())
                 }
+                ResponseParams::Show(params) => self.state.tell_pane(
+                    params.pane(),
+                    vec![PaneEvent::Show {
+                        component: params.component().clone(),
+                    }],
+                ),
                 // NOTE: Nothing is done about a pane finishing beyond waiting for the layout which
                 // follows it, since that is what says which panes are left.
                 ResponseParams::PaneExited(_) => None,
@@ -845,11 +836,11 @@ mod session {
             CommandParser::new()
                 .bind(
                     [prefix(), then(Key::Char('%'))],
-                    run(Command::SplitVertically),
+                    run(Command::SplitVertically { component: None }),
                 )
                 .bind(
                     [prefix(), then(Key::Char('"'))],
-                    run(Command::SplitHorizontally),
+                    run(Command::SplitHorizontally { component: None }),
                 )
                 .bind([prefix(), then(Key::Char('+'))], run(Command::SplitQuad))
                 .bind(
@@ -1117,8 +1108,8 @@ mod session {
             // about a pane. Listing the sessions, making one, and detaching are none of them, and
             // asking first would be giving up on those whenever there is no pane to be had.
             let params: RequestParams = match command {
-                Command::SplitVertically => Self::split(Split::Beside),
-                Command::SplitHorizontally => Self::split(Split::Below),
+                Command::SplitVertically { component } => self.split(Split::Beside, component),
+                Command::SplitHorizontally { component } => self.split(Split::Below, component),
                 // NOTE: The pane is split side by side and then each half one above the other,
                 // which makes a grid of four. The second split is of whichever pane what is typed
                 // goes to once the first is done, which is the new one, so it is the daemon which
@@ -1137,7 +1128,7 @@ mod session {
                     };
                     return Some(Effect::Requests(vec![
                         Request::builder()
-                            .params(Self::split(Split::Beside))
+                            .params(self.split(Split::Beside, None))
                             .build(),
                         of(Target::Current),
                         of(Target::Id(pane)),
@@ -1177,6 +1168,18 @@ mod session {
                 ),
                 Command::SwitchPanePrevious => Self::swap(self.active()?, false),
                 Command::SwitchPaneNext => Self::swap(self.active()?, true),
+                Command::SwapPane { one, other } => RequestParams::SwapPanes(
+                    SwapPanesRequestParams::builder()
+                        .one(Target::Named(one))
+                        .other(Target::Named(other))
+                        .build(),
+                ),
+                Command::SendKeys { pane, keys } => RequestParams::SendKeys(
+                    SendKeysRequestParams::builder()
+                        .pane(Target::Named(pane))
+                        .bytes(KeyNotation::terminal_bytes(&keys))
+                        .build(),
+                ),
                 // NOTE: Saying what something is called without saying what to call it is what
                 // asks for a name, the way tmux asks for one at its own prompt. What it is called
                 // already is what is typed over.
@@ -1287,14 +1290,43 @@ mod session {
         }
 
         /// Return what asking for the pane what is typed goes to to be split the given way asks
-        /// for.
-        fn split(split: Split) -> RequestParams {
+        /// for, with the new pane showing the component.
+        fn split(&self, split: Split, component: Option<InshCommand>) -> RequestParams {
             return RequestParams::SplitPane(
                 SplitPaneRequestParams::builder()
                     .pane(Target::Current)
                     .split(split)
+                    .component(component.and_then(|component| self.component(component)))
                     .build(),
             );
+        }
+
+        /// Return what a new pane shows for the component typed at the prompt, which is the
+        /// browser when it is a file to edit with no file given.
+        fn component(&self, component: InshCommand) -> Option<PaneComponent> {
+            return match component {
+                InshCommand::Browse => Some(PaneComponent::Browse),
+                InshCommand::Find { phrase } => Some(PaneComponent::Find { phrase }),
+                InshCommand::Search { phrase } => Some(PaneComponent::Search { phrase }),
+                InshCommand::Edit {
+                    file_line_column, ..
+                } => {
+                    let file_line_column: FileLineColumn = file_line_column?;
+                    let file: &PathBuf = file_line_column.file().as_ref()?;
+                    // NOTE: The line and column are counted from one, the way they are typed.
+                    let at: Option<Position> = file_line_column.line().map(|line| {
+                        Position::new(
+                            line.saturating_sub(1),
+                            file_line_column.column().unwrap_or(1).saturating_sub(1),
+                        )
+                    });
+                    Some(PaneComponent::Edit {
+                        path: self.typed_dir(&file.to_string_lossy()),
+                        at,
+                    })
+                }
+                InshCommand::Chat { prompt } => Some(PaneComponent::Chat { prompt }),
+            };
         }
 
         /// Return what asking for the line on the given side of the pane to move asks for.
@@ -1689,47 +1721,8 @@ mod session {
 
         /// Return the pane which is next along in the given direction, which is none at all when
         /// there is not one that way.
-        ///
-        /// Of the panes which are wholly that way, the nearest is taken, and of those the one
-        /// which lines up with this pane the most. Lining up matters more than being near, since
-        /// a pane which is alongside is the one meant even when a nearer one only clips a corner.
         fn pane_toward(&self, toward: Toward) -> Option<Uuid> {
-            let layout = self.layout.as_ref()?;
-            let from: &PaneLayout = layout
-                .panes()
-                .iter()
-                .find(|pane| pane.pane() == layout.pane())?;
-
-            let (at, size) = (from.at(), from.size());
-            let (near, far): (usize, usize) = match toward {
-                Toward::Left | Toward::Right => (at.row, at.row + size.rows),
-                Toward::Up | Toward::Down => (at.column, at.column + size.columns),
-            };
-
-            layout
-                .panes()
-                .iter()
-                .filter(|pane| pane.pane() != layout.pane())
-                .filter_map(|pane| {
-                    let (corner, other) = (pane.at(), pane.size());
-
-                    let gap: usize = match toward {
-                        Toward::Left => at.column.checked_sub(corner.column + other.columns)?,
-                        Toward::Right => corner.column.checked_sub(at.column + size.columns)?,
-                        Toward::Up => at.row.checked_sub(corner.row + other.rows)?,
-                        Toward::Down => corner.row.checked_sub(at.row + size.rows)?,
-                    };
-
-                    let (start, end): (usize, usize) = match toward {
-                        Toward::Left | Toward::Right => (corner.row, corner.row + other.rows),
-                        Toward::Up | Toward::Down => (corner.column, corner.column + other.columns),
-                    };
-                    let overlap: usize = end.min(far).saturating_sub(start.max(near));
-
-                    Some((pane, gap, overlap))
-                })
-                .max_by_key(|(_, gap, overlap)| (*overlap, usize::MAX - *gap))
-                .map(|(pane, _, _)| *pane.pane())
+            return self.layout.as_ref()?.pane_toward(toward);
         }
 
         /// Send what was typed where it goes.

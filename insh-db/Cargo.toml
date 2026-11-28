@@ -36,6 +36,15 @@ pq-sys = { workspace = true }
 # Used for the vector column type and the distance operators that pgvector adds.
 pgvector = { workspace = true }
 
+# Used for when chats were last said something in.
+chrono = { workspace = true }
+
+# Used for what the tools of a chat were given and told about.
+serde_json = { workspace = true }
+
+# Used for generating the builder pattern for structs.
+typed-builder = { workspace = true }
+
 [build-dependencies]
 # Used to get the PostgreSQL archive which is embedded and which pgvector is built against.
 postgresql_archive = { workspace = true }

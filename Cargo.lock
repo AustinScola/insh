@@ -858,11 +858,13 @@ checksum = "ebe9f7eaef33febd60290c5a9f3b0571d03c4c04a24739cd64808ce30e65a5d3"
 dependencies = [
  "bitflags",
  "byteorder",
+ "chrono",
  "diesel_derives",
  "downcast-rs 2.0.2",
  "itoa",
  "pq-sys",
  "r2d2",
+ "serde_json",
 ]
 
 [[package]]
@@ -1734,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "insh"
-version = "0.6.11"
+version = "0.7.0"
 dependencies = [
  "ansi",
  "bitflags",
@@ -1785,6 +1787,7 @@ dependencies = [
  "serde",
  "strum",
  "terminal-emulator",
+ "test-case",
  "typed-builder",
  "uuid",
 ]
@@ -1793,6 +1796,7 @@ dependencies = [
 name = "insh-db"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "common",
  "diesel",
  "diesel_migrations",
@@ -1803,12 +1807,14 @@ dependencies = [
  "postgresql_commands",
  "postgresql_embedded",
  "pq-sys",
+ "serde_json",
  "test-case",
+ "typed-builder",
 ]
 
 [[package]]
 name = "inshd"
-version = "0.6.11"
+version = "0.7.0"
 dependencies = [
  "ai-client",
  "ansi",
@@ -2470,6 +2476,7 @@ name = "phrase-searcher"
 version = "0.1.0"
 dependencies = [
  "highlighter",
+ "ignore",
  "log",
  "regex",
  "serde",

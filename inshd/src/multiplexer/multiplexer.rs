@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 
+use super::multiplexer_call::{MultiplexerCall, PaneInfo};
 use super::output::{Output, Reader, Writer};
 use super::pane::{Pane, Props as PaneProps};
 use super::session::Session;
@@ -14,10 +15,11 @@ use crate::disconnected_client::DisconnectedClient;
 use crate::stop::Stop;
 
 use insh_api::{
-    ChangedDirResponseParams, CopyPaneResponseParams, DetachedResponseParams, DirScope,
-    LayoutResponseParams, PaneExitedResponseParams, PaneKind, PaneScreen, PaneScreenResponseParams,
-    RequestParams, Response, ResponseParams, SearchPaneResponseParams, SessionSummary,
-    SessionsResponseParams, Split, Target,
+    ChangedDirResponseParams, CopyPaneResponseParams, DetachedResponseParams, DirScope, Layout,
+    LayoutResponseParams, PaneComponent, PaneExitedResponseParams, PaneKind, PaneLayout,
+    PaneScreen, PaneScreenResponseParams, Request, RequestParams, Response, ResponseParams,
+    SearchPaneResponseParams, SessionSummary, SessionsResponseParams, ShowResponseParams, Split,
+    Target,
 };
 use rend::{Location, Size};
 
@@ -58,6 +60,8 @@ pub struct Multiplexer {
     disconnected_clients_rx: Receiver<DisconnectedClient>,
     /// A sender of responses.
     contexted_responses_tx: Sender<ContextedResponse>,
+    /// A receiver of what tools ask.
+    calls_rx: Receiver<MultiplexerCall>,
     /// A receiver of a stop sentinel.
     stop_rx: Receiver<Stop>,
     /// How many rows of a pane are kept after they have scrolled off the top of it.
@@ -95,6 +99,12 @@ impl Multiplexer {
         columns: 80,
     };
 
+    /// The client which what tools ask is done as, which is never sent anything.
+    ///
+    /// NOTE: What a tool asks is done the way a client showing the session would have it done, so
+    /// that every command does the same thing whoever it is run by.
+    const TOOLS: Uuid = Uuid::from_u128(u128::MAX);
+
     /// Run the multiplexer.
     pub fn run(&mut self) {
         log::info!("Multiplexer running.");
@@ -117,6 +127,14 @@ impl Multiplexer {
                         Ok(output) => self.handle_output(output),
                         Err(error) => {
                             log::error!("Error receiving what a pane wrote: {}", error);
+                        }
+                    }
+                }
+                recv(self.calls_rx) -> call => {
+                    match call {
+                        Ok(call) => self.handle_call(call),
+                        Err(error) => {
+                            log::error!("Error receiving a call: {}", error);
                         }
                     }
                 }
@@ -169,11 +187,41 @@ impl Multiplexer {
                 params.pane(),
                 params.split(),
                 params.dir().cloned(),
+                params.component().cloned(),
             ),
+            RequestParams::SwapPanes(params) => {
+                let screens: Vec<PaneScreen> = match self.session_of_mut(&client) {
+                    Some(session) => {
+                        let one: Option<Uuid> = session.find_pane(params.one());
+                        let other: Option<Uuid> = session.find_pane(params.other());
+                        match (one, other) {
+                            (Some(one), Some(other)) if session.swap_panes(&one, &other) => {}
+                            _ => return,
+                        }
+                        session.fit();
+                        Self::whole_screens(session)
+                    }
+                    None => return,
+                };
+
+                let session: Uuid = match self.attachments.get(&client) {
+                    Some(attachment) => attachment.session,
+                    None => return,
+                };
+                self.tell_all_about_layout(session, screens);
+            }
+            RequestParams::SendKeys(params) => {
+                if let Some(session) = self.session_of_mut(&client) {
+                    let pane: Option<Uuid> = session.find_pane(params.pane());
+                    if let Some(pane) = pane.and_then(|pane| session.pane_mut(&pane)) {
+                        pane.write(params.bytes());
+                    }
+                }
+            }
             RequestParams::SelectPane(params) => {
                 let pane: Uuid = *params.pane();
                 if let Some(session) = self.session_of_mut(&client) {
-                    session.window_mut().select(pane);
+                    session.focus(pane);
                 }
                 self.tell_about_layout(&client, Vec::new());
             }
@@ -472,6 +520,204 @@ impl Multiplexer {
         }
     }
 
+    /// Do what a tool asks.
+    fn handle_call(&mut self, call: MultiplexerCall) {
+        match call {
+            MultiplexerCall::Ask {
+                pane,
+                requests,
+                reply_tx,
+            } => {
+                let layout: Result<Layout, String> = self.ask(pane, requests);
+                let _ = reply_tx.send(layout);
+            }
+            MultiplexerCall::Panes { reply_tx } => {
+                let _ = reply_tx.send(self.pane_infos());
+            }
+            MultiplexerCall::Read {
+                from,
+                pane,
+                lines,
+                reply_tx,
+            } => {
+                let read: Result<String, String> =
+                    self.found(from, &pane).and_then(|(session, pane)| {
+                        self.sessions
+                            .get(&session)
+                            .and_then(|session| session.pane(&pane))
+                            .and_then(|pane| pane.tail(lines))
+                            .ok_or_else(|| {
+                                "The pane shows one of insh's own components, which has no screen to read."
+                                    .to_string()
+                            })
+                    });
+                let _ = reply_tx.send(read);
+            }
+            MultiplexerCall::Show {
+                from,
+                pane,
+                component,
+                reply_tx,
+            } => {
+                let shown: Result<Uuid, String> = self.show(from, &pane, component);
+                let _ = reply_tx.send(shown);
+            }
+        }
+    }
+
+    /// Return the session a tool used from the pane is about, which is the one shown last when it
+    /// is used from none.
+    fn session_for(&self, from: Option<Uuid>) -> Result<Uuid, String> {
+        let session: Option<Uuid> = match from {
+            Some(pane) => self.session_with(&pane),
+            None => self
+                .last
+                .filter(|session| self.sessions.contains_key(session)),
+        };
+        return session.ok_or_else(|| "There is no session.".to_string());
+    }
+
+    /// Return the session and the pane the target is, looked for in the session a tool used from
+    /// the pane is about.
+    fn found(&self, from: Option<Uuid>, target: &Target) -> Result<(Uuid, Uuid), String> {
+        if let Target::Id(pane) = target {
+            if let Some(session) = self.session_with(pane) {
+                return Ok((session, *pane));
+            }
+        }
+
+        let session: Uuid = self.session_for(from)?;
+        let pane: Uuid = self
+            .sessions
+            .get(&session)
+            .and_then(|session| session.find_pane(target))
+            .ok_or_else(|| "There is no such pane.".to_string())?;
+        return Ok((session, pane));
+    }
+
+    /// Do what the requests ask, as though a client showing the session the pane is in made them,
+    /// and return how the session is arranged afterwards.
+    fn ask(&mut self, from: Option<Uuid>, requests: Vec<RequestParams>) -> Result<Layout, String> {
+        let session: Uuid = self.session_for(from)?;
+        let size: Size = self
+            .attachments
+            .values()
+            .find(|attachment| attachment.session == session)
+            .map_or(Self::STARTING_SIZE, |attachment| attachment.size);
+
+        self.attachments.insert(
+            Self::TOOLS,
+            Attachment {
+                session,
+                request: Uuid::nil(),
+                size,
+            },
+        );
+        for params in requests {
+            let request: Request = Request::builder().params(params).build();
+            self.handle_request(
+                ContextedRequest::builder()
+                    .client_uuid(Self::TOOLS)
+                    .request(request)
+                    .build(),
+            );
+        }
+        // NOTE: A tool can have made a session of its own or ended the one it was about, so it is
+        // whichever session the tools were left showing which is said.
+        let session: Uuid = match self.attachments.remove(&Self::TOOLS) {
+            Some(attachment) => attachment.session,
+            None => session,
+        };
+
+        // NOTE: Some of what can be asked is only told to the client which asked, since a client
+        // asks for it for itself, so every client is told about the session afterwards.
+        let screens: Vec<PaneScreen> = match self.sessions.get_mut(&session) {
+            Some(session) => Self::whole_screens(session),
+            None => return Err("The session has ended.".to_string()),
+        };
+        self.tell_all_about_layout(session, screens);
+
+        return self
+            .sessions
+            .get(&session)
+            .map(Session::layout)
+            .ok_or_else(|| "The session has ended.".to_string());
+    }
+
+    /// Show one of insh's own components in the pane the target is, and return which pane it is.
+    fn show(
+        &mut self,
+        from: Option<Uuid>,
+        target: &Target,
+        component: PaneComponent,
+    ) -> Result<Uuid, String> {
+        let (session, pane): (Uuid, Uuid) = self.found(from, target)?;
+
+        match self
+            .sessions
+            .get_mut(&session)
+            .and_then(|session| session.pane_mut(&pane))
+        {
+            Some(shown) if shown.kind() == PaneKind::Program => {
+                return Err("The pane has a program running in it.".to_string());
+            }
+            Some(shown) => shown.show(component.clone()),
+            None => return Err("There is no such pane.".to_string()),
+        }
+
+        self.tell_all(
+            session,
+            ResponseParams::Show(
+                ShowResponseParams::builder()
+                    .pane(pane)
+                    .component(component)
+                    .build(),
+            ),
+        );
+        return Ok(pane);
+    }
+
+    /// Return every pane of every session, the way a tool is told about them.
+    fn pane_infos(&self) -> Vec<PaneInfo> {
+        let mut infos: Vec<PaneInfo> = Vec::new();
+
+        let mut sessions: Vec<&Session> = self.sessions.values().collect();
+        sessions.sort_by_key(|session| session.made());
+        for session in sessions {
+            let shown: Vec<PaneLayout> = session.layouts();
+            for window in session.windows() {
+                let looked_at: bool = window.id() == session.window().id();
+                for id in window.tree().panes() {
+                    let pane: &Pane = match session.pane(&id) {
+                        Some(pane) => pane,
+                        None => continue,
+                    };
+                    let layout: Option<&PaneLayout> = match looked_at {
+                        true => shown.iter().find(|layout| *layout.pane() == id),
+                        false => None,
+                    };
+                    infos.push(
+                        PaneInfo::builder()
+                            .pane(id)
+                            .name(session.pane_name(window, &id))
+                            .session(session.name().to_string())
+                            .window(window.name().to_string())
+                            .kind(pane.kind())
+                            .component(pane.component().cloned())
+                            .dir(pane.dir().cloned())
+                            .at(layout.map(PaneLayout::at))
+                            .size(layout.map(PaneLayout::size))
+                            .focused(looked_at && id == window.active())
+                            .unfocused(pane.unfocused())
+                            .build(),
+                    );
+                }
+            }
+        }
+
+        return infos;
+    }
+
     /// Take the bytes a program wrote as having been written on the screen of its pane, and tell
     /// whichever clients are showing it.
     fn handle_output(&mut self, output: Output) {
@@ -742,7 +988,14 @@ impl Multiplexer {
     }
 
     /// Split a pane of the session a client is showing.
-    fn split(&mut self, client: &Uuid, target: &Target, split: Split, dir: Option<PathBuf>) {
+    fn split(
+        &mut self,
+        client: &Uuid,
+        target: &Target,
+        split: Split,
+        dir: Option<PathBuf>,
+        component: Option<PaneComponent>,
+    ) {
         let session: Uuid = match self.attachments.get(client) {
             Some(attachment) => attachment.session,
             None => return,
@@ -767,7 +1020,7 @@ impl Multiplexer {
         };
 
         let new: Pane = match self.open_pane(size, dir) {
-            Some(new) => new,
+            Some(new) => new.showing(component),
             None => return,
         };
 
@@ -1196,6 +1449,10 @@ impl Multiplexer {
     /// Send the response to the client on the given request.
     #[allow(unused_variables)]
     fn send(&self, client: Uuid, request: Uuid, params: ResponseParams, last: bool) {
+        if client == Self::TOOLS {
+            return;
+        }
+
         let response = Response::builder()
             .uuid(request)
             .last(last)

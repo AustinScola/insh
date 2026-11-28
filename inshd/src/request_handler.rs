@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::agents::AgentsHandle;
 use crate::config::Config;
 use crate::contexted_request::ContextedRequest;
 use crate::contexted_response::ContextedResponse;
@@ -44,6 +45,8 @@ pub struct RequestHandler {
     db_version: String,
     /// Turns text into vectors.
     embedder: Arc<Embedder>,
+    /// Something to ask the agents with.
+    agents: AgentsHandle,
 }
 
 impl RequestHandler {
@@ -125,7 +128,7 @@ impl RequestHandler {
                             Box::new(AiStatus::builder().configured(self.config.ai().configured()).build())
                         }
                         RequestParams::Chat(params) => {
-                            Box::new(Chat::run(params, self.config.clone(), &self.db_conn_pool, self.embedder.clone()))
+                            Box::new(Chat::run(params, self.config.clone(), &self.db_conn_pool, self.agents.clone()))
                         }
                         RequestParams::ListChats(params) => {
                             Box::new(ListChats::new(params, self.db_conn_pool.clone()))

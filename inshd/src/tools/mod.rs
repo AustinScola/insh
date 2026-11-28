@@ -1,7 +1,31 @@
 //! The tools which the inference engine can use.
+mod cancel_subscription;
+mod edit_file;
+mod fetch_web;
+mod find_files;
+mod list_agents;
+mod list_buffers;
+mod list_dir;
+mod list_panes;
+mod message_agent;
+mod multiplexer_command;
+mod open_file;
+mod pane_input;
+mod read_chat;
+mod read_file;
+mod read_pane;
+mod rename_chat;
+mod run_bash;
+mod search_chats;
+mod search_files;
+mod search_web;
+mod start_agent;
+mod stop_agent;
+mod subscribe_file_edits;
 mod tool;
+mod tool_context;
+mod tool_input;
 mod toolbox;
-mod web_fetch;
-mod web_search;
 
-pub use toolbox::Toolbox;
+pub use tool_context::ToolContext;
+pub use toolbox::{Called, Toolbox};

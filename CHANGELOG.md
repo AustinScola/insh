@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.12
+- Make inshie into a harness.
+
 ## 0.6.11
 - Add an editor.
 

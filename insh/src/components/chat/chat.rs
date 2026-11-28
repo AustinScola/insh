@@ -25,6 +25,7 @@ mod props {
 
     use rend::Size;
     use typed_builder::TypedBuilder;
+    use uuid::Uuid;
 
     /// The properties of the chat.
     #[derive(TypedBuilder)]
@@ -36,6 +37,13 @@ mod props {
         /// What to say to start with.
         #[builder(default)]
         pub prompt: Option<String>,
+        /// Whether to say what to start with once there is an inference engine to say it to,
+        /// rather than waiting for enter to be pressed.
+        #[builder(default)]
+        pub send: bool,
+        /// The pane the chat is in.
+        #[builder(default)]
+        pub pane: Option<Uuid>,
     }
 }
 pub use props::Props;
@@ -305,6 +313,7 @@ mod chat {
                                 .chat_id(self.state.chat_id())
                                 .dir(self.state.dir().to_path_buf())
                                 .message(message.clone())
+                                .pane(self.state.pane())
                                 .build(),
                         ))
                         .build();
@@ -328,9 +337,22 @@ mod chat {
             let last: bool = response.last();
 
             match response.params() {
-                ResponseParams::AiStatus(params) => self.state.perform(Action::Configured {
-                    configured: params.configured(),
-                }),
+                ResponseParams::AiStatus(params) => {
+                    self.state.perform(Action::Configured {
+                        configured: params.configured(),
+                    });
+                    // NOTE: A chat which was opened to say something says it as soon as there is
+                    // something to say it to, the same as pressing enter.
+                    if !(params.configured() && self.state.take_send()) {
+                        return None;
+                    }
+                    let enter = TermEvent::KeyEvent(KeyEvent {
+                        key: Key::CarriageReturn,
+                        mods: KeyMods::NONE,
+                    });
+                    let effect = self.input.handle(InputEvent::TermEvent(enter));
+                    self.handle_input_effect(effect)
+                }
                 // The next thing said starts a new chat rather than going to one which is not
                 // there any more. What is being typed is left alone, since it is not part of
                 // what was deleted.
@@ -508,6 +530,10 @@ mod state {
         dir: PathBuf,
         /// The size of the chat.
         size: Size,
+        /// The pane the chat is in.
+        pane: Option<Uuid>,
+        /// Whether to say what to start with once there is an inference engine to say it to.
+        send: bool,
         /// Whether there is an inference engine to talk to, once it is known.
         configured: Option<bool>,
         /// Which chat is being had, once there is one.
@@ -535,6 +561,8 @@ mod state {
             Self {
                 dir: props.dir,
                 size: props.size,
+                pane: props.pane,
+                send: props.send && props.prompt.is_some(),
                 configured: None,
                 chat_id: None,
                 opening: None,
@@ -553,6 +581,16 @@ mod state {
         /// Return the directory the chat is about.
         pub fn dir(&self) -> &Path {
             &self.dir
+        }
+
+        /// Return the pane the chat is in.
+        pub fn pane(&self) -> Option<Uuid> {
+            self.pane
+        }
+
+        /// Return whether to say what to start with, taking it as said.
+        pub fn take_send(&mut self) -> bool {
+            std::mem::take(&mut self.send)
         }
 
         /// Return the size of the chat.

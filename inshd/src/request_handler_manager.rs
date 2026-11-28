@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 
+use crate::agents::AgentsHandle;
 use crate::config::Config;
 use crate::contexted_request::ContextedRequest;
 use crate::contexted_response::ContextedResponse;
@@ -41,6 +42,8 @@ pub struct RequestHandlerManager {
     db_version: String,
     /// Turns text into vectors.
     embedder: Arc<Embedder>,
+    /// Something to ask the agents with.
+    agents: AgentsHandle,
 }
 
 impl RequestHandlerManager {
@@ -75,6 +78,7 @@ impl RequestHandlerManager {
                 .db_conn_pool(self.db_conn_pool.clone())
                 .db_version(self.db_version.clone())
                 .embedder(self.embedder.clone())
+                .agents(self.agents.clone())
                 .build();
             let name: String = format!("request-handler-{}", request_handler_num).to_string();
             let request_handler_handle: JoinHandle<()> = thread::Builder::new()
@@ -108,6 +112,7 @@ impl RequestHandlerManager {
                         .db_conn_pool(self.db_conn_pool.clone())
                         .db_version(self.db_version.clone())
                         .embedder(self.embedder.clone())
+                        .agents(self.agents.clone())
                         .build();
                     let name: String = format!("request-handler-{}", number).to_string();
                     let request_handler_handle: JoinHandle<()> = thread::Builder::new()

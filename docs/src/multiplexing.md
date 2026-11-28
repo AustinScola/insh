@@ -5,9 +5,9 @@ are all borrowed. As is the usage of a prefix.
 ## Normal Mode
 | Command                            | Status bar command                                   | Description                                                               |
 |------------------------------------|------------------------------------------------------|---------------------------------------------------------------------------|
-| `<Ctrl>-b %`                       | split-vertically                                     | Split the current pane vertically.                                        |
-| `<Ctrl>-b "`                       | split-horizontally                                   | Split the current pane horizontally.                                      |
-| `<Ctrl>-b +`                       | split-quad                                           | Split the current pane horizontally and then vertically.                  |
+| `<Ctrl>-b %`                       | split-vertically [component] [args]...               | Split the current pane vertically.                                        |
+| `<Ctrl>-b "`                       | split-horizontally [component] [args]...             | Split the current pane horizontally.                                      |
+| `<Ctrl>-b +`                       | split-quad [component] [args]...                     | Split the current pane horizontally and then vertically.                  |
 | `<Ctrl>-b c`                       | new-window [name]                                    | Create a new window.                                                      |
 |                                    | new-session [name]                                   | Create a new session.                                                     |
 | `<Ctrl>-b x`                       | kill-pane [name]                                     | Kill a pane (default current).                                            |
@@ -25,14 +25,16 @@ are all borrowed. As is the usage of a prefix.
 | `<Ctrl>-b z`                       | toggle-zoom                                          | Toggle zooming the current pane.                                          |
 | `<Ctrl>-b {`                       | switch-pane-previous                                 | Switch the current pane with the previous pane.                           |
 | `<Ctrl>-b }`                       | switch-pane-next                                     | Switch the current pane with the next pane.                               |
+| `<Ctrl>-b }`                       | swap-pane <pan> <pane>                               | Swap two panes.                                                           |
 |                                    | rename-pane <name>                                   | Rename the current pane.                                                  |
 | `<Ctrl>-b ,`                       | rename-window <name>                                 | Rename the current window.                                                |
 | `<Ctrl>-b $`                       | rename-session <name>                                | Rename the current session.                                               |
 |                                    | set-dir [--window \| -w \| --session \| -s] \<dir>   | Set the default starting directory for a window/session (default window). |
-|                                    | change-dir [--window \| -w \| --session \| -s] \<dir> | Change the directory for a window/session (default window).               |
+|                                    | change-dir [--window \| -w \| --session \| -s] \<dir> | Change the directory for a window/session (default window).              |
 | `<Ctrl>-b [`                       | change-mode copy                                     | Enter copy mode                                                           |
 | `<Ctrl>-b s`                       | list-sessions \| ls                                  | View the session, window, and pane switcher.                              |
 | `<Ctrl>-b :`                       | change-mode prompt                                   | Prompt for a command.                                                     |
+|                                    | send-keys <pane> <keys>                              | Send keys to a pane.                                                      |
 |                                    | detach                                               | Detach from the current session.                                          |
 
 ## Copy Mode

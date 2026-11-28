@@ -26,11 +26,73 @@ diesel::table! {
         dir -> Text,
         created -> Timestamptz,
         updated -> Timestamptz,
+        parent -> Nullable<Int8>,
+        origin -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    chat_turns (id) {
+        id -> Int8,
+        chat_id -> Int8,
+        said_id -> Int8,
+        model -> Text,
+        instructions -> Nullable<Text>,
+        tools -> Jsonb,
+        error -> Nullable<Text>,
+        started -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    chat_rounds (id) {
+        id -> Int8,
+        turn_id -> Int8,
+        content -> Text,
+        tokens -> Nullable<Int8>,
+        thinking_tokens -> Nullable<Int8>,
+        duration_ms -> Int8,
+        created -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    chat_thoughts (id) {
+        id -> Int8,
+        round_id -> Int8,
+        thinking -> Nullable<Text>,
+        signature -> Nullable<Text>,
+        redacted -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    chat_tool_calls (id) {
+        id -> Int8,
+        round_id -> Int8,
+        call_id -> Text,
+        name -> Text,
+        input -> Jsonb,
+        malformed -> Nullable<Text>,
+        result -> Nullable<Text>,
+        is_error -> Nullable<Bool>,
+        duration_ms -> Nullable<Int8>,
     }
 }
 
 diesel::joinable!(chat_messages -> chats (chat_id));
-diesel::allow_tables_to_appear_in_same_query!(chat_messages, chats);
+diesel::joinable!(chat_turns -> chats (chat_id));
+diesel::joinable!(chat_rounds -> chat_turns (turn_id));
+diesel::joinable!(chat_thoughts -> chat_rounds (round_id));
+diesel::joinable!(chat_tool_calls -> chat_rounds (round_id));
+diesel::allow_tables_to_appear_in_same_query!(
+    chat_messages,
+    chat_rounds,
+    chat_thoughts,
+    chat_tool_calls,
+    chat_turns,
+    chats
+);
 
 diesel::table! {
     command_history (id) {
