@@ -1005,6 +1005,27 @@ impl ChangeDirRequestParams {
         return &self.dir;
     }
 }
+/// Request parameters for setting the default starting directory for a window or session and
+/// taking the browser in every pane of it there, which is setting and changing it at once.
+#[derive(Debug, TypedBuilder, Serialize, Deserialize)]
+pub struct DirRequestParams {
+    /// What to set it for, and which panes to take there.
+    scope: DirScope,
+    /// The directory.
+    dir: PathBuf,
+}
+
+impl DirRequestParams {
+    /// Return what to set it for, and which panes to take there.
+    pub fn scope(&self) -> DirScope {
+        return self.scope;
+    }
+
+    /// Return the directory.
+    pub fn dir(&self) -> &PathBuf {
+        return &self.dir;
+    }
+}
 
 /// Request parameters for sending what is typed to every pane of the window at once, or stopping.
 #[derive(Debug, TypedBuilder, Serialize, Deserialize)]
@@ -1188,10 +1209,11 @@ impl ResizeClientRequestParams {
 ///
 /// These are shared so that the daemon, which is what suggests a command, and the client, which is
 /// what works out which one was typed, never disagree about which there are.
-pub const COMMAND_NAMES: [&str; 30] = [
+pub const COMMAND_NAMES: [&str; 31] = [
     "change-dir",
     "change-mode",
     "detach",
+    "dir",
     "focus-down",
     "focus-left",
     "focus-right",

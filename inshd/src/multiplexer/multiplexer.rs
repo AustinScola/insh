@@ -391,63 +391,17 @@ impl Multiplexer {
                 self.tell_all_about_layout(session, Vec::new());
             }
             RequestParams::SetDir(params) => {
-                let (scope, dir) = (params.scope(), params.dir().clone());
-                let session: Uuid = match self.attachments.get(&client) {
-                    Some(attachment) => attachment.session,
-                    None => return,
-                };
-                match (self.sessions.get_mut(&session), scope) {
-                    (Some(session), DirScope::Window) => session.window_mut().set_dir(dir),
-                    (Some(session), DirScope::Session) => session.set_dir(dir),
-                    (None, _) => return,
-                }
-                // NOTE: Every client showing the session is told, since whichever of them next
-                // draws a new pane is the one which has to know where it starts.
-                self.tell_all_about_layout(session, Vec::new());
+                self.set_dir(&client, params.scope(), params.dir().clone());
             }
             RequestParams::ChangeDir(params) => {
+                self.change_dir(&client, params.scope(), params.dir().clone());
+            }
+            // NOTE: This is setting the directory and changing it at once, which is the one
+            // request so that the two never happen apart from one another.
+            RequestParams::Dir(params) => {
                 let (scope, dir) = (params.scope(), params.dir().clone());
-                let session: Uuid = match self.attachments.get(&client) {
-                    Some(attachment) => attachment.session,
-                    None => return,
-                };
-                let changed: &mut Session = match self.sessions.get_mut(&session) {
-                    Some(changed) => changed,
-                    None => return,
-                };
-
-                let panes: Vec<Uuid> = match scope {
-                    DirScope::Window => changed.window().tree().panes(),
-                    DirScope::Session => changed.pane_ids(),
-                };
-                // NOTE: A pane with a program in it is left where it is, since there is no telling
-                // the program to go anywhere.
-                let panes: Vec<Uuid> = panes
-                    .into_iter()
-                    .filter(|pane| {
-                        changed
-                            .pane(pane)
-                            .is_some_and(|pane| pane.kind() == PaneKind::Component)
-                    })
-                    .collect();
-                for pane in &panes {
-                    if let Some(pane) = changed.pane_mut(pane) {
-                        pane.set_dir(dir.clone());
-                    }
-                }
-
-                // NOTE: The clients are only told about the panes which they may be showing. The
-                // rest start out in the directory the next time they are shown, since that is
-                // what a pane a client has not seen yet starts out in.
-                self.tell_all(
-                    session,
-                    ResponseParams::ChangedDir(
-                        ChangedDirResponseParams::builder()
-                            .panes(panes)
-                            .dir(dir)
-                            .build(),
-                    ),
-                );
+                self.set_dir(&client, scope, dir.clone());
+                self.change_dir(&client, scope, dir);
             }
             RequestParams::SyncPanes(_) => {
                 match self.session_of_mut(&client) {
@@ -1329,6 +1283,68 @@ impl Multiplexer {
             .filter(|pane| shown.contains(&pane.id()))
             .filter_map(Pane::whole_screen)
             .collect();
+    }
+
+    /// Set the directory a new pane of the window or session the client is showing starts in.
+    fn set_dir(&mut self, client: &Uuid, scope: DirScope, dir: PathBuf) {
+        let session: Uuid = match self.attachments.get(client) {
+            Some(attachment) => attachment.session,
+            None => return,
+        };
+        match (self.sessions.get_mut(&session), scope) {
+            (Some(session), DirScope::Window) => session.window_mut().set_dir(dir),
+            (Some(session), DirScope::Session) => session.set_dir(dir),
+            (None, _) => return,
+        }
+        // NOTE: Every client showing the session is told, since whichever of them next draws a
+        // new pane is the one which has to know where it starts.
+        self.tell_all_about_layout(session, Vec::new());
+    }
+
+    /// Take the browser in every pane of the window or session the client is showing to the
+    /// directory.
+    fn change_dir(&mut self, client: &Uuid, scope: DirScope, dir: PathBuf) {
+        let session: Uuid = match self.attachments.get(client) {
+            Some(attachment) => attachment.session,
+            None => return,
+        };
+        let changed: &mut Session = match self.sessions.get_mut(&session) {
+            Some(changed) => changed,
+            None => return,
+        };
+
+        let panes: Vec<Uuid> = match scope {
+            DirScope::Window => changed.window().tree().panes(),
+            DirScope::Session => changed.pane_ids(),
+        };
+        // NOTE: A pane with a program in it is left where it is, since there is no telling the
+        // program to go anywhere.
+        let panes: Vec<Uuid> = panes
+            .into_iter()
+            .filter(|pane| {
+                changed
+                    .pane(pane)
+                    .is_some_and(|pane| pane.kind() == PaneKind::Component)
+            })
+            .collect();
+        for pane in &panes {
+            if let Some(pane) = changed.pane_mut(pane) {
+                pane.set_dir(dir.clone());
+            }
+        }
+
+        // NOTE: The clients are only told about the panes which they may be showing. The rest
+        // start out in the directory the next time they are shown, since that is what a pane a
+        // client has not seen yet starts out in.
+        self.tell_all(
+            session,
+            ResponseParams::ChangedDir(
+                ChangedDirResponseParams::builder()
+                    .panes(panes)
+                    .dir(dir)
+                    .build(),
+            ),
+        );
     }
 
     /// Return the session the client is showing.

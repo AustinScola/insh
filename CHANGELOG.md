@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.6.12
+## 0.7.1
+- Add a `dir` command.
+
+## 0.7.0
 - Make inshie into a harness.
 
 ## 0.6.11

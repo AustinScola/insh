@@ -31,6 +31,7 @@ are all borrowed. As is the usage of a prefix.
 | `<Ctrl>-b $`                       | rename-session <name>                                | Rename the current session.                                               |
 |                                    | set-dir [--window \| -w \| --session \| -s] \<dir>   | Set the default starting directory for a window/session (default window). |
 |                                    | change-dir [--window \| -w \| --session \| -s] \<dir> | Change the directory for a window/session (default window).              |
+|                                    | dir [--window \| -w \| --session \| -s] \<dir>       | A combination of `set-dir` and `change-dir`.                              |
 | `<Ctrl>-b [`                       | change-mode copy                                     | Enter copy mode                                                           |
 | `<Ctrl>-b s`                       | list-sessions \| ls                                  | View the session, window, and pane switcher.                              |
 | `<Ctrl>-b :`                       | change-mode prompt                                   | Prompt for a command.                                                     |
