@@ -10,6 +10,7 @@ use super::error::ChatError;
 use super::message::Message;
 use super::reply::Reply;
 use super::sse::{SseEvent, SseEvents};
+use super::usage::Usage;
 
 use typed_builder::TypedBuilder;
 use ureq::BodyReader;
@@ -31,6 +32,9 @@ pub struct ChatStream {
     /// The reply so far.
     #[builder(default)]
     reply: Reply,
+    /// How many tokens the reply has come to so far.
+    #[builder(default)]
+    usage: Usage,
     /// Whether the reply is over.
     #[builder(default)]
     done: bool,
@@ -58,17 +62,20 @@ impl Iterator for ChatStream {
                 match delta {
                     Delta::Text(text) => return Some(Ok(Chunk::Text(text))),
                     Delta::Thinking { text, .. } => return Some(Ok(Chunk::Thinking(text))),
-                    Delta::Tokens { total, thinking } => {
-                        return Some(Ok(Chunk::Tokens { total, thinking }))
+                    Delta::Usage(usage) => {
+                        self.usage.merge(&usage);
+                        return Some(Ok(Chunk::Usage(self.usage)));
                     }
                     Delta::Done => {
                         self.done = true;
                         return Some(Ok(Chunk::Done));
                     }
                     // These are only worth anything put together, which the reply does.
-                    Delta::Signature { .. } | Delta::Redacted { .. } | Delta::ToolCall { .. } => {
-                        continue
-                    }
+                    Delta::Signature { .. }
+                    | Delta::Redacted { .. }
+                    | Delta::ToolCall { .. }
+                    | Delta::ServerToolUse { .. }
+                    | Delta::ServerToolResult { .. } => continue,
                 }
             }
 

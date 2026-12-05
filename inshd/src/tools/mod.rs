@@ -15,6 +15,7 @@ mod read_chat;
 mod read_file;
 mod read_pane;
 mod rename_chat;
+mod replace_text;
 mod run_bash;
 mod search_chats;
 mod search_files;

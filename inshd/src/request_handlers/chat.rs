@@ -3,10 +3,14 @@ use std::time::Duration;
 
 use crate::agents::{AgentsHandle, Listening};
 use crate::ai_streamer::Streamed;
+use crate::chat_command::{ChatCommand, Doing};
+use crate::chat_usage::ChatTally;
 use crate::config::Config;
 
 use ai_client::{AiClient, ChatOptions, Message, Role};
-use insh_api::{ChatRequestParams, ChatResponseParams, ResponseParams, ResponseParamsAndLast};
+use insh_api::{
+    ChatRequestParams, ChatResponseParams, ChatUsage, ResponseParams, ResponseParamsAndLast,
+};
 use insh_db::{chats, DbConnPool};
 
 use crossbeam::channel::Receiver;
@@ -45,6 +49,8 @@ pub struct Chat {
     results_rx: Option<Receiver<Streamed>>,
     /// What went wrong before the reply could be asked for, if anything did.
     failure: Option<String>,
+    /// What to say in answer to a command, when what was typed was one.
+    answer: Option<String>,
     /// If the reply is over.
     done: bool,
     /// A pool of connections to the database.
@@ -54,6 +60,10 @@ pub struct Chat {
     /// This is only set for a chat which was started by this request, since one which was already
     /// going has a name.
     namer: Option<AiClient>,
+    /// What the chat came to before this reply, once it is known.
+    tally: Option<ChatTally>,
+    /// The model which replies.
+    model: String,
 }
 
 impl Chat {
@@ -68,9 +78,12 @@ impl Chat {
             chat_id: params.chat_id(),
             results_rx: None,
             failure: None,
+            answer: None,
             done: false,
             db_conn_pool: db_conn_pool.clone(),
             namer: None,
+            tally: None,
+            model: config.ai().model().to_string(),
         };
 
         if let Err(failure) = chat.start(params, config, agents) {
@@ -91,6 +104,33 @@ impl Chat {
             return Err("No AI inference engine is configured.".to_string());
         }
 
+        // NOTE: What the chat came to is read before anything is said, so that none of this reply
+        // is in it yet. Failing to read it only costs saying what the chat came to.
+        if let Some(chat_id) = params.chat_id() {
+            match ChatTally::read(&self.db_conn_pool, chat_id) {
+                Ok(tally) => self.tally = Some(tally),
+                Err(error) => log::error!("{}", error),
+            }
+        }
+
+        // NOTE: A command is done here and answered straight away. Neither it nor the answer is
+        // said to the agent or kept with the chat.
+        if let Some(command) = ChatCommand::parse(params.message()) {
+            let doing: Doing = Doing::builder()
+                .chat_id(params.chat_id())
+                .tally(self.tally.as_ref())
+                .pane(params.pane().copied())
+                .configured(config.ai().effort())
+                .db_conn_pool(&self.db_conn_pool)
+                .agents(&agents)
+                .build();
+            self.answer = Some(match command {
+                Ok(command) => command.run(&doing),
+                Err(usage) => usage,
+            });
+            return Ok(());
+        }
+
         let listening: Listening = agents.say(
             params.chat_id(),
             params.dir().to_path_buf(),
@@ -99,6 +139,10 @@ impl Chat {
         )?;
 
         self.chat_id = Some(listening.chat_id);
+        // A chat which this started has come to nothing before this reply.
+        if self.tally.is_none() && listening.new {
+            self.tally = Some(ChatTally::default());
+        }
         self.results_rx = Some(listening.streamed_rx);
         if listening.new {
             self.namer = Some(
@@ -195,25 +239,25 @@ impl Chat {
     }
 
     /// Return the parameters of a response carrying a piece of the reply.
-    fn response_params(
-        &self,
-        delta: String,
-        tokens: Option<(usize, usize)>,
-        duration: Duration,
-        thinking: bool,
-        activity: Option<String>,
-        error: Option<String>,
-    ) -> ResponseParams {
+    fn response_params(&self, streamed: Streamed) -> ResponseParams {
+        let usage: Option<ChatUsage> = self.tally.as_ref().map(|tally| {
+            tally.with(
+                &self.model,
+                &streamed.usage,
+                streamed.context,
+                streamed.duration,
+            )
+        });
+
         return ResponseParams::Chat(
             ChatResponseParams::builder()
                 .chat_id(self.chat_id)
-                .delta(delta)
-                .tokens(tokens.map(|(total, _)| total))
-                .thinking_tokens(tokens.map(|(_, thought)| thought))
-                .thinking(thinking)
-                .activity(activity)
-                .duration(duration)
-                .error(error)
+                .delta(streamed.delta)
+                .usage(usage)
+                .thinking(streamed.thinking)
+                .activity(streamed.activity)
+                .duration(streamed.duration)
+                .error(streamed.error)
                 .build(),
         );
     }
@@ -237,14 +281,31 @@ impl Iterator for Chat {
             self.done = true;
             return Some(
                 ResponseParamsAndLast::builder()
-                    .response_params(self.response_params(
-                        String::new(),
-                        None,
-                        Duration::ZERO,
-                        false,
-                        None,
-                        Some(failure),
-                    ))
+                    .response_params(
+                        self.response_params(
+                            Streamed::builder()
+                                .duration(Duration::ZERO)
+                                .error(Some(failure))
+                                .build(),
+                        ),
+                    )
+                    .last(true)
+                    .build(),
+            );
+        }
+
+        if let Some(answer) = self.answer.take() {
+            self.done = true;
+            return Some(
+                ResponseParamsAndLast::builder()
+                    .response_params(
+                        self.response_params(
+                            Streamed::builder()
+                                .delta(answer)
+                                .duration(Duration::ZERO)
+                                .build(),
+                        ),
+                    )
                     .last(true)
                     .build(),
             );
@@ -259,14 +320,14 @@ impl Iterator for Chat {
                 self.done = true;
                 return Some(
                     ResponseParamsAndLast::builder()
-                        .response_params(self.response_params(
-                            String::new(),
-                            None,
-                            Duration::ZERO,
-                            false,
-                            None,
-                            Some(error.to_string()),
-                        ))
+                        .response_params(
+                            self.response_params(
+                                Streamed::builder()
+                                    .duration(Duration::ZERO)
+                                    .error(Some(error.to_string()))
+                                    .build(),
+                            ),
+                        )
                         .last(true)
                         .build(),
                 );
@@ -279,15 +340,8 @@ impl Iterator for Chat {
 
         return Some(
             ResponseParamsAndLast::builder()
-                .response_params(self.response_params(
-                    streamed.delta,
-                    streamed.tokens,
-                    streamed.duration,
-                    streamed.thinking,
-                    streamed.activity,
-                    streamed.error,
-                ))
                 .last(streamed.done)
+                .response_params(self.response_params(streamed))
                 .build(),
         );
     }

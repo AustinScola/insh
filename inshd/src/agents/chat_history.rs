@@ -1,6 +1,6 @@
 //! What has been said in a chat, the way the inference engine was told it.
 
-use ai_client::{Message, Role, Thought, ToolCall, ToolResult};
+use ai_client::{Message, Role, ServerToolUse, Thought, ToolCall, ToolResult};
 use insh_db::chats;
 use insh_db::turns::{self, Round, Turn};
 use insh_db::DbConnPool;
@@ -83,6 +83,20 @@ impl ChatHistory {
                         turns::Thought::Redacted { data } => {
                             Thought::Redacted { data: data.clone() }
                         }
+                    })
+                    .collect(),
+            )
+            .server_tool_uses(
+                round
+                    .server_tool_uses
+                    .iter()
+                    .map(|used| {
+                        ServerToolUse::builder()
+                            .id(used.call_id.clone())
+                            .name(used.name.clone())
+                            .input(used.input.clone())
+                            .result(used.result.clone())
+                            .build()
                     })
                     .collect(),
             )

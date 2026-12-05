@@ -1,6 +1,6 @@
 //! A message in a conversation.
 
-use super::tool::{Thought, ToolCall, ToolResult};
+use super::tool::{ServerToolUse, Thought, ToolCall, ToolResult};
 
 use serde::Serialize;
 use typed_builder::TypedBuilder;
@@ -26,6 +26,9 @@ pub struct Message {
     /// What the engine thought before it said this, when it is the engine which said it.
     #[builder(default)]
     pub thoughts: Vec<Thought>,
+    /// The tools which the engine used itself, when it is the engine which said it.
+    #[builder(default)]
+    pub server_tool_uses: Vec<ServerToolUse>,
     /// The tools which the engine asked to use, when it is the engine which said it.
     #[builder(default)]
     pub tool_calls: Vec<ToolCall>,

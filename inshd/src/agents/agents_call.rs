@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::ai_streamer::Streamed;
 
+use ai_client::Effort;
 use insh_db::chats::Origin;
 
 use crossbeam::channel::{self, Receiver, Sender};
@@ -69,6 +70,20 @@ pub enum AgentsCall {
     Stopped {
         /// The chat of the agent.
         agent: i64,
+    },
+    /// Remember how hard the inference engine is to think in the next chat started in a pane.
+    SetPendingEffort {
+        /// The pane.
+        pane: Uuid,
+        /// How hard.
+        effort: Effort,
+    },
+    /// Say how hard the inference engine is to think in the next chat started in a pane.
+    PendingEffort {
+        /// The pane.
+        pane: Uuid,
+        /// Where to say it.
+        reply_tx: Sender<Option<Effort>>,
     },
 }
 
@@ -192,6 +207,22 @@ impl AgentsHandle {
         if let Err(error) = self.send(AgentsCall::Stopped { agent }) {
             log::error!("{}", error);
         }
+    }
+
+    /// Remember how hard the inference engine is to think in the next chat started in a pane.
+    ///
+    /// NOTE: Effort belongs to a chat, and a pane which has not said anything yet has no chat to
+    /// set it on, so it is kept until the chat is started.
+    pub fn set_pending_effort(&self, pane: Uuid, effort: Effort) -> Result<(), String> {
+        return self.send(AgentsCall::SetPendingEffort { pane, effort });
+    }
+
+    /// Return how hard the inference engine is to think in the next chat started in a pane, when
+    /// it has been set.
+    pub fn pending_effort(&self, pane: Uuid) -> Result<Option<Effort>, String> {
+        let (reply_tx, reply_rx): (Sender<Option<Effort>>, Receiver<_>) = channel::bounded(1);
+        self.send(AgentsCall::PendingEffort { pane, reply_tx })?;
+        return Self::hear(reply_rx);
     }
 
     /// Send a call to the agents.

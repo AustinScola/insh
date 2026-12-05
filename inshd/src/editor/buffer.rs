@@ -56,6 +56,8 @@ pub enum Asked {
     Vim(Position),
     /// Scroll what whoever is moving the cursor is shown.
     Scroll(Scroll),
+    /// Stop pressing keys for the cursor, since the one just pressed failed.
+    Stop,
 }
 
 /// Which way to scroll, and by how many lines.
@@ -266,6 +268,71 @@ impl Buffer {
         }
 
         self.cursors.insert(*id, cursor);
+    }
+
+    /// Replace every hit of the old text with the new text as one change of the cursor's, and
+    /// return the lines each replacement is now on.
+    ///
+    /// The cursor is left at the first character of the last replacement which is not
+    /// whitespace.
+    pub fn replace_all(&mut self, id: &Uuid, old: &str, new: &str) -> Vec<Range<usize>> {
+        let mut cursor: Cursor = match self.cursors.remove(id) {
+            Some(cursor) => cursor,
+            None => return Vec::new(),
+        };
+        cursor.message = None;
+
+        let hits: Vec<(Position, Position)> = self.text.hits(old);
+        // NOTE: Every hit before the last one is before where it starts, so replacing them in the
+        // text before it says where the last replacement lands.
+        let landing: Option<Position> = hits.last().map(|(start, _)| {
+            let indent: &str = &new[..new.len() - new.trim_start().len()];
+            let before: String = self
+                .text
+                .slice(Position::default(), *start)
+                .replace(old, new)
+                + indent;
+            Position::new(
+                before.matches('\n').count(),
+                before
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count(),
+            )
+        });
+        // NOTE: The last hit is replaced first, so that where each of the ones before it is stays
+        // the same.
+        for (start, end) in hits.iter().rev() {
+            self.take(*start, *end);
+            self.put(*start, new);
+        }
+
+        let taken: usize = old.matches('\n').count();
+        let put: usize = new.matches('\n').count();
+        // NOTE: New text which ends with a newline ends at the start of the line after it, which
+        // none of it is on.
+        let last: usize = match new.ends_with('\n') {
+            true => put.saturating_sub(1),
+            false => put,
+        };
+        let lines: Vec<Range<usize>> = hits
+            .iter()
+            .enumerate()
+            .map(|(index, (start, _))| {
+                let first: usize = start.line + index * put - index * taken;
+                first..first + last + 1
+            })
+            .collect();
+
+        if let Some(landing) = landing {
+            cursor.go(landing);
+        }
+        self.history.commit(*id, false);
+        cursor.at = self.text.within(cursor.at, cursor.mode);
+        self.cursors.insert(*id, cursor);
+        return lines;
     }
 
     /// Write the text to the file.
@@ -658,7 +725,8 @@ impl Buffer {
                     "vim" => return Some(Asked::Vim(cursor.at)),
                     "vim!" => return Some(Asked::Vim(cursor.at)),
                     _ => {
-                        cursor.message = Some(format!("Not an editor command: {}", command));
+                        cursor.message = Some(format!("Invalid command: {}", command));
+                        return Some(Asked::Stop);
                     }
                 }
             }
@@ -860,6 +928,12 @@ impl Buffer {
         let at: Position = cursor.at;
         let last: usize = self.text.len() - 1;
 
+        let mode: EditorMode = cursor.mode;
+        let to_first = |line: usize| -> Position {
+            let line: usize = line.min(last);
+            Position::new(line, self.text.first_non_blank(line, mode))
+        };
+
         let to_line = |line: usize, column: usize| -> Position {
             let line: usize = line.min(last);
             Position::new(line, column.min(self.text.last_column(line, cursor.mode)))
@@ -868,14 +942,14 @@ impl Buffer {
         let prefix: Option<char> = cursor.prefix.take();
 
         match key {
-            EditorKey::Char('g') if prefix == Some('g') => cursor.at = to_line(0, cursor.column),
+            EditorKey::Char('g') if prefix == Some('g') => cursor.go(to_first(0)),
             EditorKey::Char('g') => cursor.prefix = Some('g'),
-            EditorKey::Char('K') => cursor.at = to_line(0, cursor.column),
+            EditorKey::Char('K') => cursor.go(to_first(0)),
             // NOTE: With a count it is the line counted from one rather than the last which is gone
             // to.
             EditorKey::Char('J') | EditorKey::Char('G') => {
                 let line: usize = count.map_or(last, |count| count.saturating_sub(1));
-                cursor.at = to_line(line, cursor.column)
+                cursor.go(to_first(line))
             }
             EditorKey::Char('h') => {
                 cursor.go(Position::new(at.line, at.column.saturating_sub(times)))
@@ -1747,7 +1821,7 @@ mod tests {
     #[test_case("l:vim\n", Some(Asked::Vim(Position::new(0, 1))); "open in vim")]
     #[test_case("vx:vim\n", None; "open in vim is refused with unwritten changes")]
     #[test_case("vx:vim!\n", Some(Asked::Vim(Position::new(0, 0))); "open in vim even with unwritten changes")]
-    #[test_case(":nope\n", None; "an unknown command")]
+    #[test_case(":nope\n", Some(Asked::Stop); "an unknown command")]
     #[test_case("\x05", Some(Asked::Scroll(Scroll::Down(1))); "scroll down")]
     #[test_case("3\x05", Some(Asked::Scroll(Scroll::Down(3))); "a count scrolls down more than one line")]
     #[test_case("\x19", Some(Asked::Scroll(Scroll::Up(1))); "scroll up")]
@@ -1873,5 +1947,54 @@ mod tests {
                 .runs(&lines, 0..lines.len());
             assert_eq!(kept, afresh, "after {:?}", keys);
         }
+    }
+
+    #[test_case("a\nfoo\nb\nfoo", "foo", "x\ny", "a\nx\ny\nb\nx\ny", &[1..3, 4..6]; "with more lines")]
+    #[test_case("a\nfoo\nbar\nb\nfoo\nbar", "foo\nbar", "x", "a\nx\nb\nx", &[1..2, 3..4]; "with fewer lines")]
+    #[test_case("a\nb\nc", "b\n", "x\ny\n", "a\nx\ny\nc", &[1..3]; "ending with a newline")]
+    #[test_case("abc", "x", "y", "abc", &[]; "with no hit")]
+    fn test_replacing_all(
+        contents: &str,
+        old: &str,
+        new: &str,
+        expected: &str,
+        lines: &[std::ops::Range<usize>],
+    ) {
+        let scratch: Scratch = Scratch::new(contents);
+        let mut buffer: Buffer = open(&scratch);
+
+        assert_eq!(buffer.replace_all(&FIRST, old, new), lines.to_vec());
+        assert_eq!(text(&buffer), expected);
+    }
+
+    #[test_case("let foo = bar;", "bar", "baz", Position::new(0, 10); "in the middle of a line")]
+    #[test_case("foo foo", "foo", "x\n    y", Position::new(1, 6); "after another on the same line")]
+    #[test_case("a foo", "foo", "  x", Position::new(0, 4); "past the indentation of the new text")]
+    fn test_replacing_all_leaves_the_cursor_on_the_last(
+        contents: &str,
+        old: &str,
+        new: &str,
+        expected: Position,
+    ) {
+        let scratch: Scratch = Scratch::new(contents);
+        let mut buffer: Buffer = open(&scratch);
+
+        buffer.replace_all(&FIRST, old, new);
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, expected);
+    }
+
+    #[test]
+    fn test_replacing_all_is_one_change_which_moves_the_cursor_and_others() {
+        let scratch: Scratch = Scratch::new("a\n    foo\nb\n    foo\nc");
+        let mut buffer: Buffer = open(&scratch);
+        buffer.add(SECOND, Position::new(4, 0), CursorOwner::User);
+
+        buffer.replace_all(&FIRST, "foo", "x\n    y");
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, Position::new(4, 4));
+        assert_eq!(buffer.cursor(&SECOND).unwrap().at, Position::new(6, 0));
+        typed(&mut buffer, &FIRST, "u");
+        assert_eq!(text(&buffer), "a\n    foo\nb\n    foo\nc");
     }
 }

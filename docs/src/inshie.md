@@ -1,5 +1,5 @@
 # Inshie
-Inshie is an AI chatbot.
+Inshie is an AI chatbot and coding harness.
 
 | Command          | Description                                |
 |------------------|--------------------------------------------|
@@ -12,6 +12,14 @@ Inshie is an AI chatbot.
 | `<Ctrl>-y`       | Scroll up.                                 |
 | `<Ctrl>-n`       | Start a new conversation.                  |
 | `<Ctrl>-h`       | Open the Inshie conversation history.      |
+
+## Inshie Commands
+Inshie has `/` commands that can be used from a chat.
+
+| Command                         | Description                     |
+|---------------------------------|---------------------------------|
+| `/usage`                        | Print usage statistics.         |
+| `/effort` high \| medium \| low | Set the reasoning effort level. |
 
 ## Inshie Conversation History
 View and manage the conversation history for Inshie.
@@ -27,6 +35,7 @@ View and manage the conversation history for Inshie.
 | `<Ctrl>-e`       | Scroll down.                                                |
 | `<Ctrl>-y`       | Scroll up.                                                  |
 | `n`              | Start a new chat.                                           |
+| `r`              | Rename a chat.                                              |
 | `/`              | Search past chats.                                          |
 | `dd`             | Delete the selected chat.                                   |
 

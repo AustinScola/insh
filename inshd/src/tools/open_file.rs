@@ -64,6 +64,10 @@ impl OpenFile {
 }
 
 impl Tool for OpenFile {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }

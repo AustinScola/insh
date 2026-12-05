@@ -4,6 +4,7 @@ use std::io::BufReader;
 
 use super::api::Api;
 use super::chunk::Chunk;
+use super::effort::Effort;
 use super::error::ChatError;
 use super::message::Message;
 use super::sse::SseEvents;
@@ -57,7 +58,7 @@ impl AiClient {
         for chunk in self.chat(options)? {
             match chunk? {
                 Chunk::Text(text) => reply.push_str(&text),
-                Chunk::Thinking(_) | Chunk::Tokens { .. } => {}
+                Chunk::Thinking(_) | Chunk::Usage(_) => {}
                 Chunk::Done => break,
             }
         }
@@ -132,4 +133,7 @@ pub struct ChatOptions {
     /// Whether the inference engine is allowed to ask to use one of them.
     #[builder(default)]
     pub tool_choice: ToolChoice,
+    /// How hard the inference engine thinks, or nothing to leave it up to the engine.
+    #[builder(default)]
+    pub effort: Option<Effort>,
 }

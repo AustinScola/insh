@@ -267,6 +267,9 @@ mod pane {
                     matches!(self, Self::Chat(_) | Self::History(_))
                 }
                 ResponseParams::ListChats(_) => matches!(self, Self::History(_)),
+                ResponseParams::RenameChat(_) => {
+                    matches!(self, Self::History(_) | Self::HistorySearcher(_))
+                }
                 ResponseParams::SearchChats(_) => matches!(self, Self::HistorySearcher(_)),
                 _ => true,
             }

@@ -2,7 +2,7 @@
 
 /// Contains the [`Searcher`] component.
 mod searcher {
-    use super::super::{Chats, Entry, Movement};
+    use super::super::{Chats, Entry, Movement, Rename, Renaming};
     use super::{Effect, Focus};
     use crate::components::common::{
         Footer, FooterProps, Hover, PaneContentsEvent as Event, Phrase, PhraseEffect, PhraseEvent,
@@ -35,6 +35,8 @@ mod searcher {
         phrase: Phrase,
         /// Which part of the searcher has focus.
         focus: Focus,
+        /// Renaming the chats.
+        rename: Rename,
         /// The search which was made last.
         ///
         /// NOTE: Every pane is told about every response, and this is the only search wanted here.
@@ -58,6 +60,7 @@ mod searcher {
                 chats,
                 phrase,
                 focus: Focus::Phrase,
+                rename: Rename::default(),
                 searching: None,
                 pane_unfocused: false,
             }
@@ -72,6 +75,7 @@ mod searcher {
                 Event::SetFocus { focused } => {
                     self.pane_unfocused = !focused;
                     self.phrase.handle(PhraseEvent::SetPaneFocus { focused });
+                    self.rename.set_pane_focus(focused);
                     None
                 }
                 Event::Response(response) => self.handle_response(response),
@@ -80,6 +84,11 @@ mod searcher {
                     None
                 }
                 Event::TermEvent(TermEvent::Mouse(mouse_event)) => self.handle_mouse(mouse_event),
+                // What is typed while a chat is being renamed goes into the new name rather
+                // than to what was searched for or to what was found.
+                Event::TermEvent(term_event) if self.rename.is_active() => {
+                    self.handle_rename(term_event)
+                }
                 Event::TermEvent(term_event) => match self.focus {
                     Focus::Phrase => self.handle_phrase(term_event),
                     Focus::Chats => match term_event {
@@ -104,8 +113,18 @@ mod searcher {
             if size.rows > CHROME_ROWS {
                 fabric = fabric.quilt_bottom(self.chats.render(
                     Size::new(size.rows - CHROME_ROWS, size.columns),
-                    matches!(self.focus, Focus::Chats) && !self.pane_unfocused,
+                    // What is typed goes into the new name while a chat is being renamed, so what
+                    // was found is left the color of what does not have it.
+                    matches!(self.focus, Focus::Chats)
+                        && !self.pane_unfocused
+                        && !self.rename.is_active(),
                 ));
+            }
+
+            // The bar along the bottom is what the new name for a chat is typed into, so while one
+            // is being renamed it says that rather than where you are in what was found.
+            if let Some(bar) = self.rename.render(Size::new(1, size.columns)) {
+                return fabric.quilt_bottom(bar);
             }
 
             let footer_props = FooterProps::builder()
@@ -120,6 +139,17 @@ mod searcher {
         /// Return where in it looking back through it starts, which is the end of what is being
         /// typed or the start of the selected chat.
         pub fn copy_start(&self) -> Option<Location> {
+            // The new name for a chat is typed into the bar along the bottom, which is below
+            // the box what to search for is typed into and what was found between them.
+            if let Some(end) = self.rename.end() {
+                return Some(
+                    Location::builder()
+                        .row(PHRASE_ROWS + self.chats.rows())
+                        .column(end)
+                        .build(),
+                );
+            }
+
             let (row, column): (usize, usize) = match self.focus {
                 Focus::Phrase => (0, self.phrase.end()),
                 // The box which what to search for is typed into is drawn above the chats.
@@ -133,7 +163,14 @@ mod searcher {
         ///
         /// The box what to search for is typed into is while it is not being typed in, and
         /// otherwise only a row with a chat in it is.
+        ///
+        /// Nothing is while a chat is being renamed, since pressing on anything only calls
+        /// that off.
         pub fn hovers(&self, row: usize) -> Option<Hover> {
+            if self.rename.is_active() {
+                return None;
+            }
+
             match row.checked_sub(PHRASE_ROWS) {
                 None => (self.focus != Focus::Phrase).then_some(Hover::Row),
                 Some(row) => self
@@ -191,6 +228,7 @@ mod searcher {
                     self.focus = Focus::Phrase;
                     None
                 }
+                (Key::Char('r'), KeyMods::NONE) => self.rename(),
                 (Key::CarriageReturn, _) | (Key::Char('l'), KeyMods::NONE) => {
                     let entry: &Entry = self.chats.selected()?;
                     Some(Effect::Open { id: entry.id })
@@ -199,11 +237,36 @@ mod searcher {
             }
         }
 
+        /// Start renaming the selected chat.
+        fn rename(&mut self) -> Option<Effect> {
+            let entry: &Entry = match self.chats.selected() {
+                Some(entry) => entry,
+                None => return Some(Effect::Bell),
+            };
+
+            self.rename.start(entry.id);
+
+            None
+        }
+
+        /// Handle something typed into the box which the new name for a chat goes in.
+        fn handle_rename(&mut self, term_event: TermEvent) -> Option<Effect> {
+            match self.rename.handle(term_event) {
+                Renaming::Nothing | Renaming::Cancelled => None,
+                Renaming::Renamed(request) => Some(Effect::Request(request)),
+                Renaming::Bell => Some(Effect::Bell),
+            }
+        }
+
         /// Handle something done with the mouse.
         ///
         /// Pressing on the box what to search for is typed into goes back to it, and pressing on
         /// the chats goes to them, so the mouse goes between the two the way the keys do.
         fn handle_mouse(&mut self, mouse_event: MouseEvent) -> Option<Effect> {
+            if self.rename.handle_mouse(&mouse_event) {
+                return None;
+            }
+
             match mouse_event.kind {
                 MouseEventKind::Press(MouseButton::Left) if mouse_event.row < PHRASE_ROWS => {
                     if self.focus == Focus::Chats {
@@ -243,6 +306,12 @@ mod searcher {
             let params = match response.params() {
                 ResponseParams::SearchChats(_) if uuid != self.searching => return None,
                 ResponseParams::SearchChats(params) => params,
+                ResponseParams::RenameChat(params) => {
+                    return match self.rename.handle_response(uuid, params, &mut self.chats) {
+                        Some(Renaming::Bell) => Some(Effect::Bell),
+                        _ => None,
+                    };
+                }
                 _ => {
                     #[cfg(feature = "logging")]
                     log::error!("Unexpected response parameters.");

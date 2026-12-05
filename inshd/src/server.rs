@@ -380,17 +380,19 @@ impl Server {
         let _ = scheduler_handle.join();
         log::info!("Scheduler stopped.");
 
+        // NOTE: The agents are stopped before the request handlers, since a request handler passing
+        // on a reply waits for the agent to finish it, and would otherwise never stop.
+        log::info!("Stopping the agents...");
+        agents_stop_tx.send(Stop::new()).unwrap();
+        let _ = agents_thread_handle.join();
+        log::info!("Agents stopped.");
+
         request_handler_manager_stop_tx.send(Stop::new()).unwrap();
         let _ = request_handler_manager_handle.join();
         log::info!("Request handler manager stopped.");
 
         log_forwarder_stop_tx.send(Stop::new()).unwrap();
         let _ = log_forwarder_handle.join();
-
-        log::info!("Stopping the agents...");
-        agents_stop_tx.send(Stop::new()).unwrap();
-        let _ = agents_thread_handle.join();
-        log::info!("Agents stopped.");
 
         log::info!("Stopping the multiplexer...");
         multiplexer_stop_tx.send(Stop::new()).unwrap();

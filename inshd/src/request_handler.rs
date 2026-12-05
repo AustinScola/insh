@@ -9,8 +9,9 @@ use crate::contexted_response::ContextedResponse;
 use crate::log_subscription::LogSubscription;
 use crate::request_handlers::{
     AiStatus, Chat, CreateFile, DatabaseInfo, DeleteChat, FindFiles, GetChat, GetFileContents,
-    GetFiles, ListChats, ReplacePhrase, RunCommand, SearchChats, SearchPhrase, StreamLogs,
-    SuggestCommand, SuggestDir, SuggestFile, SuggestFindPattern, SuggestSearchPhrase, VisitDir,
+    GetFiles, ListChats, RenameChat, ReplacePhrase, RunCommand, SearchChats, SearchPhrase,
+    StreamLogs, SuggestCommand, SuggestDir, SuggestFile, SuggestFindPattern, SuggestSearchPhrase,
+    VisitDir,
 };
 use crate::stop::Stop;
 
@@ -141,6 +142,9 @@ impl RequestHandler {
                         }
                         RequestParams::DeleteChat(params) => {
                             Box::new(DeleteChat::new(params, self.db_conn_pool.clone()))
+                        }
+                        RequestParams::RenameChat(params) => {
+                            Box::new(RenameChat::new(params, self.db_conn_pool.clone()))
                         }
                         // NOTE: Everything about panes, windows and sessions is routed to the
                         // multiplexer by the scheduler and never reaches a request handler, so

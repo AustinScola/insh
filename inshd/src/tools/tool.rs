@@ -26,6 +26,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Return whether the inference engine is only told about the tool once it searches for it,
+    /// which keeps a tool which is seldom used from taking up room in every request.
+    fn deferred(&self) -> bool {
+        false
+    }
+
     /// Use the tool, and return what it said or why it failed.
     fn call(&self, input: &Value, context: &ToolContext) -> Result<String, String>;
 }

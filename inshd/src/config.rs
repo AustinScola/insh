@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use common::paths::INSH_DIR;
 
-use ai_client::Api;
+use ai_client::{Api, Effort};
 use web_client::Provider;
 
 use serde::Deserialize;
@@ -29,7 +29,7 @@ const DEFAULT_MULTIPLEXING_COMMANDS_HISTORY_LENGTH: usize = 1000;
 const DEFAULT_MULTIPLEXING_PANE_BUFFER_SIZE: usize = 20_000;
 
 /// The model which replies in a chat.
-const DEFAULT_AI_MODEL: &str = "claude-opus-5";
+const DEFAULT_AI_MODEL: &str = "claude-opus-5-5";
 
 /// What the inference engine is told about how to answer, when nothing is configured to replace
 /// it.
@@ -45,6 +45,9 @@ const DEFAULT_AI_INSTRUCTIONS: &str = r#"# Identity
 - Do not include context in answers.
 - Here is an example of how concise I want. If I ask "what color is the sky?" answer "blue" (don't even bother with a period).
 - Use bullets when appropriate (for example when ask you to list things).
+
+# Tools
+- Make every tool call which does not need the result of another in the same reply, rather than one reply at a time. For example, read every file you need at once. They are made in the order given.
 
 # Code
 - End comments with periods.
@@ -469,6 +472,9 @@ pub struct AiConfig {
     /// The kind of API the inference engine speaks.
     #[serde(default)]
     api_type: Api,
+    /// How hard the inference engine thinks, or nothing to leave it up to the engine.
+    #[serde(default)]
+    effort: Option<Effort>,
     /// What the inference engine should be told about how to answer.
     #[serde(default)]
     instructions: AiInstructionsConfig,
@@ -487,6 +493,7 @@ impl Default for AiConfig {
             api_key: None,
             model: Self::default_model(),
             api_type: Api::default(),
+            effort: None,
             instructions: AiInstructionsConfig::default(),
             search: AiSearchConfig::default(),
             tools: AiToolsConfig::default(),
@@ -518,6 +525,11 @@ impl AiConfig {
     /// Return the kind of API the inference engine speaks.
     pub fn api_type(&self) -> Api {
         self.api_type
+    }
+
+    /// Return how hard the inference engine thinks, or nothing to leave it up to the engine.
+    pub fn effort(&self) -> Option<Effort> {
+        self.effort
     }
 
     /// Return what the inference engine should be told about how to answer, which is nothing if
@@ -626,14 +638,38 @@ impl AiSearchConfig {
 /// Configuration of the tools which the inference engine can use.
 ///
 /// A tool is only offered to the inference engine when it is configured.
-#[derive(Deserialize, Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Deserialize, Debug, Clone, Eq, PartialEq)]
 pub struct AiToolsConfig {
     /// Configuration of searching and reading the web.
     #[serde(default)]
     web: Option<WebConfig>,
+    /// Whether the tools which are seldom used are deferred until the inference engine searches
+    /// for them, which only Anthropic does.
+    #[serde(default = "AiToolsConfig::default_defer")]
+    defer: bool,
+}
+
+impl Default for AiToolsConfig {
+    fn default() -> Self {
+        Self {
+            web: None,
+            defer: Self::default_defer(),
+        }
+    }
 }
 
 impl AiToolsConfig {
+    /// Return whether the tools which are seldom used are deferred by default.
+    fn default_defer() -> bool {
+        true
+    }
+
+    /// Return whether the tools which are seldom used are deferred until the inference engine
+    /// searches for them.
+    pub fn defer(&self) -> bool {
+        self.defer
+    }
+
     /// Return configuration of searching and reading the web, if it is configured.
     pub fn web(&self) -> Option<&WebConfig> {
         self.web.as_ref()

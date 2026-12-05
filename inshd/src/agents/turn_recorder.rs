@@ -6,8 +6,8 @@ use std::time::Duration;
 use crate::ai_streamer::Record;
 use crate::tools::Called;
 
-use ai_client::{Message, Thought};
-use insh_db::turns::{self, Round, ToolCall, ToolResult};
+use ai_client::{Message, Thought, Usage};
+use insh_db::turns::{self, Round, ServerToolUse, ToolCall, ToolResult};
 use insh_db::DbConnPool;
 
 use typed_builder::TypedBuilder;
@@ -28,11 +28,15 @@ pub struct TurnRecorder {
 }
 
 impl Record for TurnRecorder {
-    fn round(&self, reply: &Message, tokens: Option<(usize, usize)>, duration: Duration) {
+    fn round(&self, reply: &Message, usage: &Usage, duration: Duration) {
+        let count = |count: Option<usize>| count.map(|count| count as i64);
         let round: Round = Round::builder()
             .content(reply.content.clone())
-            .tokens(tokens.map(|(total, _)| total as i64))
-            .thinking_tokens(tokens.map(|(_, thought)| thought as i64))
+            .input_tokens(count(usage.input))
+            .cache_write_tokens(count(usage.cache_write))
+            .cache_read_tokens(count(usage.cache_read))
+            .tokens(count(usage.output))
+            .thinking_tokens(count(usage.thinking))
             .duration_ms(duration.as_millis() as i64)
             .thoughts(
                 reply
@@ -46,6 +50,20 @@ impl Record for TurnRecorder {
                         Thought::Redacted { data } => {
                             turns::Thought::Redacted { data: data.clone() }
                         }
+                    })
+                    .collect(),
+            )
+            .server_tool_uses(
+                reply
+                    .server_tool_uses
+                    .iter()
+                    .map(|used| {
+                        ServerToolUse::builder()
+                            .call_id(used.id.clone())
+                            .name(used.name.clone())
+                            .input(used.input.clone())
+                            .result(used.result.clone())
+                            .build()
                     })
                     .collect(),
             )

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::buffer::{Asked, Buffer, Scroll};
-use super::editor_call::{CursorChoice, EditorCall, FileEdit, Glance, Opened, TextEdit};
+use super::editor_call::{
+    CursorChoice, EditorCall, FileEdit, Glance, Hunk, Opened, Replaced, TextEdit,
+};
 use super::text::Edit;
 use crate::contexted_request::ContextedRequest;
 use crate::contexted_response::ContextedResponse;
@@ -254,10 +256,24 @@ impl Editor {
                 path,
                 cursor,
                 keys,
+                around,
                 reply_tx,
             } => {
-                let glance: Result<Glance, String> = self.press(agent, &path, cursor, &keys);
+                let glance: Result<Glance, String> =
+                    self.press(agent, &path, cursor, &keys, around);
                 let _ = reply_tx.send(glance);
+            }
+            EditorCall::Replace {
+                agent,
+                path,
+                old,
+                new,
+                around,
+                reply_tx,
+            } => {
+                let replaced: Result<Replaced, String> =
+                    self.replace(agent, &path, &old, &new, around);
+                let _ = reply_tx.send(replaced);
             }
             EditorCall::Read { path, reply_tx } => {
                 let lines: Option<Vec<String>> = Self::locate(&path)
@@ -322,15 +338,140 @@ impl Editor {
 
     /// Press keys for one of Inshie's cursors in the file, putting a new one in it when none is
     /// given, and return what it sees afterwards.
+    ///
+    /// NOTE: The keys stop being pressed at one which fails, since the ones after it were meant
+    /// for a text which is not there.
     fn press(
         &mut self,
         agent: i64,
         path: &Path,
         cursor: CursorChoice,
         keys: &[EditorKey],
+        around: usize,
     ) -> Result<Glance, String> {
         let path: PathBuf = self.open(path)?;
+        let cursor: Uuid = self.inshie(agent, &path, cursor)?;
 
+        let mut closed: bool = false;
+        let mut unpressed: Option<usize> = None;
+        for (index, key) in keys.iter().enumerate() {
+            let asked: Option<Asked> = match self.buffers.get_mut(&path) {
+                Some(buffer) => buffer.press(&cursor, *key),
+                None => None,
+            };
+            // NOTE: Inshie has no clipboard and nothing to scroll, so only quitting and stopping
+            // are done.
+            match asked {
+                Some(Asked::Quit | Asked::Vim(_)) => {
+                    closed = true;
+                    break;
+                }
+                Some(Asked::Stop) => {
+                    unpressed = Some(keys.len() - index - 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // NOTE: What Inshie edits is never said to anyone subscribed, since what is subscribed to
+        // is what people edit, and an agent watching would otherwise be told of its own edits.
+        if let Some(buffer) = self.buffers.get_mut(&path) {
+            buffer.take_made();
+        }
+        let glance: Option<Glance> = self
+            .buffers
+            .get(&path)
+            .and_then(|buffer| Self::glance(buffer, &cursor, closed, unpressed, around));
+        if closed {
+            self.inshies.remove(&cursor);
+            self.drop_cursor(&cursor, &path);
+        }
+        self.show_all(&path);
+
+        return glance.ok_or_else(|| "The cursor is gone.".to_string());
+    }
+
+    /// Replace every hit of the old text in the file with the new text for the agent's cursor in
+    /// it, and return what came of it along with so many lines either side of each replacement.
+    ///
+    /// The file is written afterwards, unless it already had changes which were not written, since
+    /// they may be someone else's.
+    fn replace(
+        &mut self,
+        agent: i64,
+        path: &Path,
+        old: &str,
+        new: &str,
+        around: usize,
+    ) -> Result<Replaced, String> {
+        let opened: bool = Self::locate(path).is_ok_and(|path| self.buffers.contains_key(&path));
+        let path: PathBuf = self.open(path)?;
+
+        let found: bool = self
+            .buffers
+            .get(&path)
+            .is_some_and(|buffer| !buffer.text().hits(old).is_empty());
+        if !found {
+            // NOTE: A file opened only to look for the text in is closed again, so that Inshie is
+            // not left with a cursor in a file it did not change.
+            if !opened {
+                self.buffers.remove(&path);
+            }
+            return Ok(Replaced::builder().build());
+        }
+
+        let cursor: Uuid = self.inshie(agent, &path, CursorChoice::Own)?;
+        let buffer: &mut Buffer = match self.buffers.get_mut(&path) {
+            Some(buffer) => buffer,
+            None => return Err("The file is not open.".to_string()),
+        };
+
+        let modified: bool = buffer.modified();
+        let lines: Vec<Range<usize>> = buffer.replace_all(&cursor, old, new);
+        let message: Option<String> = match modified {
+            true => Some(String::from(
+                "The file had changes which were not written before, so it was not written",
+            )),
+            false => buffer.write().err().map(|error| error.to_string()),
+        };
+        // NOTE: What Inshie edits is never said to anyone subscribed.
+        buffer.take_made();
+
+        // NOTE: Replacements close enough together for the lines around them to touch are shown
+        // as one.
+        let line_count: usize = buffer.text().len();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for range in &lines {
+            let top: usize = range.start.saturating_sub(around);
+            let bottom: usize = range.end.saturating_add(around).min(line_count);
+            match ranges.last_mut() {
+                Some(last) if top <= last.end => last.end = last.end.max(bottom),
+                _ => ranges.push(top..bottom),
+            }
+        }
+        let hunks: Vec<Hunk> = ranges
+            .into_iter()
+            .map(|range| {
+                Hunk::builder()
+                    .top(range.start)
+                    .lines(buffer.text().lines()[range].to_vec())
+                    .build()
+            })
+            .collect();
+
+        let replaced: Replaced = Replaced::builder()
+            .count(lines.len())
+            .hunks(hunks)
+            .message(message)
+            .build();
+        self.show_all(&path);
+        return Ok(replaced);
+    }
+
+    /// Return which of an agent's cursors in the open file to use, putting a new one in it when
+    /// that is what is chosen or the agent has none there.
+    fn inshie(&mut self, agent: i64, path: &Path, cursor: CursorChoice) -> Result<Uuid, String> {
         // NOTE: An agent which does not say which of its cursors to use gets the one it used last
         // in the file, so that its cursors do not pile up in it.
         let own: Option<Uuid> = match cursor {
@@ -353,13 +494,13 @@ impl Editor {
             Some(cursor) => cursor,
             None => {
                 let cursor: Uuid = Uuid::new_v4();
-                if let Some(buffer) = self.buffers.get_mut(&path) {
+                if let Some(buffer) = self.buffers.get_mut(path) {
                     buffer.add(cursor, Position::default(), CursorOwner::Inshie);
                 }
                 self.inshies.insert(
                     cursor,
                     Inshie {
-                        path: path.clone(),
+                        path: path.to_path_buf(),
                         agent,
                         used: Instant::now(),
                     },
@@ -371,35 +512,7 @@ impl Editor {
             inshie.used = Instant::now();
         }
 
-        let mut closed: bool = false;
-        for key in keys {
-            let asked: Option<Asked> = match self.buffers.get_mut(&path) {
-                Some(buffer) => buffer.press(&cursor, *key),
-                None => None,
-            };
-            // NOTE: Inshie has no clipboard and nothing to scroll, so only quitting is done.
-            if matches!(asked, Some(Asked::Quit | Asked::Vim(_))) {
-                closed = true;
-                break;
-            }
-        }
-
-        // NOTE: What Inshie edits is never said to anyone subscribed, since what is subscribed to
-        // is what people edit, and an agent watching would otherwise be told of its own edits.
-        if let Some(buffer) = self.buffers.get_mut(&path) {
-            buffer.take_made();
-        }
-        let glance: Option<Glance> = self
-            .buffers
-            .get(&path)
-            .and_then(|buffer| Self::glance(buffer, &cursor, closed));
-        if closed {
-            self.inshies.remove(&cursor);
-            self.drop_cursor(&cursor, &path);
-        }
-        self.show_all(&path);
-
-        return glance.ok_or_else(|| "The cursor is gone.".to_string());
+        return Ok(cursor);
     }
 
     /// Say the edits made to the file since they were last said to everyone subscribed to it.
@@ -436,21 +549,30 @@ impl Editor {
         });
     }
 
-    /// Return what the cursor sees of the buffer.
-    fn glance(buffer: &Buffer, cursor: &Uuid, closed: bool) -> Option<Glance> {
-        /// How many lines either side of the cursor are seen.
-        const AROUND: usize = 10;
-
+    /// Return what the cursor sees of the buffer, which is so many lines either side of it.
+    fn glance(
+        buffer: &Buffer,
+        cursor: &Uuid,
+        closed: bool,
+        unpressed: Option<usize>,
+        around: usize,
+    ) -> Option<Glance> {
         let own = buffer.cursor(cursor)?;
         let line_count: usize = buffer.text().len();
-        let top: usize = own.at.line.saturating_sub(AROUND);
-        let bottom: usize = (own.at.line + AROUND + 1).min(line_count);
+        let top: usize = own.at.line.saturating_sub(around);
+        let bottom: usize = own
+            .at
+            .line
+            .saturating_add(around)
+            .saturating_add(1)
+            .min(line_count);
 
         return Some(
             Glance::builder()
                 .cursor(*cursor)
                 .path(buffer.path().to_path_buf())
                 .closed(closed)
+                .unpressed(unpressed)
                 .mode(own.mode)
                 .at(own.at)
                 .anchor(own.anchor)
@@ -499,7 +621,7 @@ impl Editor {
                 return;
             }
             Some(Asked::Scroll(scroll)) => self.scroll(cursor, scroll),
-            None => {}
+            Some(Asked::Stop) | None => {}
         }
 
         self.show_all(&path);
@@ -700,7 +822,7 @@ mod tests {
     use std::fs::{remove_file, write};
     use std::path::PathBuf;
 
-    use super::{Buffer, CursorChoice, Editor, EditorCall, FileEdit, TextEdit};
+    use super::{Buffer, CursorChoice, Editor, EditorCall, FileEdit, Hunk, Replaced, TextEdit};
     use crate::contexted_request::ContextedRequest;
     use crate::contexted_response::ContextedResponse;
     use crate::disconnected_client::DisconnectedClient;
@@ -1005,7 +1127,7 @@ mod tests {
 
         let glance = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &keys("jx"))
+            .press(1, &path, CursorChoice::Own, &keys("jx"), 1)
             .unwrap();
         assert_eq!(glance.at, Position::new(1, 0));
         assert!(glance.modified);
@@ -1014,7 +1136,7 @@ mod tests {
         written.push(EditorKey::Enter);
         let glance = harness
             .editor
-            .press(1, &path, CursorChoice::Id(glance.cursor), &written)
+            .press(1, &path, CursorChoice::Id(glance.cursor), &written, 1)
             .unwrap();
         assert!(!glance.modified);
         assert_eq!(
@@ -1034,7 +1156,7 @@ mod tests {
 
         let glance = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')], 1)
             .unwrap();
 
         let shown: bool =
@@ -1063,7 +1185,7 @@ mod tests {
 
         let glance = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')], 1)
             .unwrap();
         assert!(harness.editor.inshies.contains_key(&glance.cursor));
         harness.editor.handle_call(EditorCall::Release { agent: 1 });
@@ -1083,23 +1205,23 @@ mod tests {
 
         let first = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')], 1)
             .unwrap();
         let again = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('j')], 1)
             .unwrap();
         assert_eq!(again.cursor, first.cursor);
         assert_eq!(again.at, Position::new(2, 0));
 
         let new = harness
             .editor
-            .press(1, &path, CursorChoice::New, &[])
+            .press(1, &path, CursorChoice::New, &[], 1)
             .unwrap();
         assert_ne!(new.cursor, first.cursor);
         let last = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[])
+            .press(1, &path, CursorChoice::Own, &[], 1)
             .unwrap();
         assert_eq!(last.cursor, new.cursor);
 
@@ -1114,7 +1236,7 @@ mod tests {
 
         harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')], 1)
             .unwrap();
         harness.editor.handle_call(EditorCall::Release { agent: 1 });
 
@@ -1134,12 +1256,12 @@ mod tests {
 
         let glance = harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[])
+            .press(1, &path, CursorChoice::Own, &[], 1)
             .unwrap();
 
         assert!(harness
             .editor
-            .press(1, &other, CursorChoice::Id(glance.cursor), &[])
+            .press(1, &other, CursorChoice::Id(glance.cursor), &[], 1)
             .is_err());
 
         remove_file(&path).unwrap();
@@ -1162,7 +1284,7 @@ mod tests {
         harness.press(CLIENT, cursor, EditorKey::Char('x'));
         harness
             .editor
-            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')])
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')], 1)
             .unwrap();
 
         let edits: Vec<FileEdit> = edits_rx.try_iter().collect();
@@ -1174,6 +1296,95 @@ mod tests {
                 text: String::from("0"),
             }]
         );
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Keys pressed for Inshie stop at a command which is not one.
+    #[test]
+    fn test_inshies_keys_stop_at_an_invalid_command() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        let keys: Vec<EditorKey> = vec![
+            EditorKey::Char(':'),
+            EditorKey::Char('3'),
+            EditorKey::Enter,
+            EditorKey::Char('x'),
+            EditorKey::Char('x'),
+        ];
+
+        let glance = harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &keys, 1)
+            .unwrap();
+
+        assert_eq!(glance.unpressed, Some(2));
+        assert_eq!(glance.message.as_deref(), Some("Invalid command: 3"));
+        assert!(!glance.modified);
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Replacing text for Inshie writes the file, and shows the lines around each replacement.
+    #[test]
+    fn test_inshie_replaces_text_and_writes() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+
+        let replaced: Replaced = harness
+            .editor
+            .replace(1, &path, "3\n4\n", "x\n", 1)
+            .unwrap();
+
+        assert_eq!(replaced.count, 1);
+        assert_eq!(replaced.message, None);
+        assert_eq!(
+            replaced.hunks,
+            vec![Hunk::builder()
+                .top(2)
+                .lines(vec!["2".to_string(), "x".to_string(), "5".to_string()])
+                .build()]
+        );
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("0\n1\n2\nx\n5\n"));
+
+        remove_file(&path).unwrap();
+    }
+
+    /// Replacing text for Inshie does not write a file with changes which were not written.
+    #[test]
+    fn test_inshie_replacing_text_does_not_write_changes_not_written() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+        harness
+            .editor
+            .press(1, &path, CursorChoice::Own, &[EditorKey::Char('x')], 1)
+            .unwrap();
+
+        let replaced: Replaced = harness
+            .editor
+            .replace(1, &path, "\n5\n", "\nx\n", 1)
+            .unwrap();
+
+        assert_eq!(replaced.count, 1);
+        assert!(replaced.message.is_some());
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("0\n"));
+
+        remove_file(&path).unwrap();
+    }
+
+    /// A file without the text in it is not left open.
+    #[test]
+    fn test_inshie_replacing_text_not_there_leaves_the_file_closed() {
+        let mut harness: Harness = Harness::new();
+        let path: PathBuf = harness.path.clone();
+
+        let replaced: Replaced = harness.editor.replace(1, &path, "x", "y", 1).unwrap();
+
+        assert_eq!(replaced.count, 0);
+        assert!(harness.editor.buffers.is_empty());
+        assert!(harness.editor.inshies.is_empty());
 
         remove_file(&path).unwrap();
     }

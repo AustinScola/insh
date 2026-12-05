@@ -25,6 +25,10 @@ pub struct ListBuffers {
 }
 
 impl Tool for ListBuffers {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

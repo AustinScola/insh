@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use crate::tools::{Called, ToolContext, Toolbox};
 
 use ai_client::{
-    AiClient, ChatOptions, ChatStream, Chunk, Message, Role, ToolChoice, ToolDefinition, ToolResult,
+    AiClient, ChatOptions, ChatStream, Chunk, Effort, Message, Role, ToolChoice, ToolDefinition,
+    ToolResult, Usage,
 };
 
 use crossbeam::channel::Sender;
@@ -36,10 +37,12 @@ pub struct Streamed {
     /// The text which arrived since the last piece.
     #[builder(default)]
     pub delta: String,
-    /// How many tokens the reply came to, once the engine has said, and how many of them were it
-    /// thinking rather than answering.
+    /// How many tokens the reply has come to, as far as the engine has said.
     #[builder(default)]
-    pub tokens: Option<(usize, usize)>,
+    pub usage: Usage,
+    /// How many tokens the conversation is now, once the engine has said.
+    #[builder(default)]
+    pub context: Option<usize>,
     /// How long the reply has been coming.
     pub duration: Duration,
     /// Whether the engine is thinking rather than answering.
@@ -59,9 +62,9 @@ pub struct Streamed {
 /// Takes note of each request a reply takes as it is made, so that everything about a reply is
 /// kept.
 pub trait Record: Send {
-    /// Take note of the reply to a request, along with how many tokens it came to, how many of
-    /// them were thinking, and how long it took.
-    fn round(&self, reply: &Message, tokens: Option<(usize, usize)>, duration: Duration);
+    /// Take note of the reply to a request, along with how many tokens it came to and how long it
+    /// took.
+    fn round(&self, reply: &Message, usage: &Usage, duration: Duration);
 
     /// Take note of what came of the tools the last request asked for.
     fn results(&self, called: &[Called]);
@@ -74,21 +77,21 @@ pub trait Record: Send {
 struct Progress {
     /// When the reply was asked for.
     started: Instant,
-    /// How many tokens the requests which are over came to, and how many of them were thinking.
-    tokens: Option<(usize, usize)>,
+    /// How many tokens the requests which are over came to.
+    usage: Usage,
+    /// How many tokens the conversation is now, which is what was sent with the latest request
+    /// and what has come back from it, once the engine has said.
+    context: Option<usize>,
     /// Whether any of the answer has been passed on yet.
     said: bool,
 }
 
 impl Progress {
     /// Return how many tokens the reply has come to, counting the request which is going.
-    fn tokens(&self, going: Option<(usize, usize)>) -> Option<(usize, usize)> {
-        match (self.tokens, going) {
-            (Some((total, thought)), Some((more, more_thought))) => {
-                Some((total + more, thought + more_thought))
-            }
-            (tokens, None) | (None, tokens) => tokens,
-        }
+    fn usage(&self, going: &Usage) -> Usage {
+        let mut usage: Usage = self.usage;
+        usage.add(going);
+        return usage;
     }
 }
 
@@ -102,6 +105,9 @@ pub struct AiStreamer {
     toolbox: Arc<Toolbox>,
     /// What the tools know about the agent using them.
     context: ToolContext,
+    /// How hard the engine thinks, or nothing to leave it up to the engine.
+    #[builder(default)]
+    effort: Option<Effort>,
     /// Whether the agent the reply is for has been stopped.
     #[builder(default)]
     stopped: Arc<AtomicBool>,
@@ -131,7 +137,8 @@ impl AiStreamer {
     ) -> Vec<Message> {
         let mut progress: Progress = Progress {
             started: Instant::now(),
-            tokens: None,
+            usage: Usage::default(),
+            context: None,
             said: false,
         };
         let tools: Vec<ToolDefinition> = self.toolbox.definitions();
@@ -150,16 +157,17 @@ impl AiStreamer {
                 .instructions(instructions.clone())
                 .tools(tools.clone())
                 .tool_choice(tool_choice)
+                .effort(self.effort)
                 .build();
 
             let asked: Instant = Instant::now();
-            let (reply, tokens): (Message, Option<(usize, usize)>) =
+            let (reply, usage): (Message, Usage) =
                 match self.stream(&client, options, &mut progress) {
                     Some(streamed) => streamed,
                     None => return messages,
                 };
             if let Some(recorder) = &self.recorder {
-                recorder.round(&reply, tokens, asked.elapsed());
+                recorder.round(&reply, &usage, asked.elapsed());
             }
 
             if reply.tool_calls.is_empty() {
@@ -169,7 +177,8 @@ impl AiStreamer {
 
             self.send(
                 Streamed::builder()
-                    .tokens(progress.tokens)
+                    .usage(progress.usage)
+                    .context(progress.context)
                     .duration(progress.started.elapsed())
                     .activity(self.toolbox.activity(&reply.tool_calls))
                     .build(),
@@ -194,7 +203,8 @@ impl AiStreamer {
 
         self.send(
             Streamed::builder()
-                .tokens(progress.tokens)
+                .usage(progress.usage)
+                .context(progress.context)
                 .duration(progress.started.elapsed())
                 .done(true)
                 .build(),
@@ -208,7 +218,7 @@ impl AiStreamer {
     }
 
     /// Stream one request's worth of the reply, and return all of it once it is over, along with
-    /// how many tokens it came to and how many of them were thinking.
+    /// how many tokens it came to.
     ///
     /// When it fails, the failure is passed on as the end of the reply and nothing is returned.
     fn stream(
@@ -216,7 +226,7 @@ impl AiStreamer {
         client: &AiClient,
         options: ChatOptions,
         progress: &mut Progress,
-    ) -> Option<(Message, Option<(usize, usize)>)> {
+    ) -> Option<(Message, Usage)> {
         let mut stream: ChatStream = match client.chat(options) {
             Ok(stream) => stream,
             Err(error) => {
@@ -224,7 +234,8 @@ impl AiStreamer {
                 self.fail(&error.to_string());
                 self.send(
                     Streamed::builder()
-                        .tokens(progress.tokens)
+                        .usage(progress.usage)
+                        .context(progress.context)
                         .duration(progress.started.elapsed())
                         .done(true)
                         .error(Some(error.to_string()))
@@ -234,7 +245,7 @@ impl AiStreamer {
             }
         };
 
-        let mut tokens: Option<(usize, usize)> = None;
+        let mut usage: Usage = Usage::default();
         let mut delta: String = String::new();
         let mut sent_at: Instant = Instant::now();
         let mut said: bool = false;
@@ -260,7 +271,8 @@ impl AiStreamer {
                         self.send(
                             Streamed::builder()
                                 .delta(mem::take(&mut delta))
-                                .tokens(progress.tokens(tokens))
+                                .usage(progress.usage(&usage))
+                                .context(progress.context)
                                 .duration(progress.started.elapsed())
                                 .build(),
                         );
@@ -274,7 +286,8 @@ impl AiStreamer {
                         self.send(
                             Streamed::builder()
                                 .delta(mem::take(&mut delta))
-                                .tokens(progress.tokens(tokens))
+                                .usage(progress.usage(&usage))
+                                .context(progress.context)
                                 .duration(progress.started.elapsed())
                                 .thinking(true)
                                 .build(),
@@ -282,10 +295,19 @@ impl AiStreamer {
                         sent_at = Instant::now();
                     }
                 }
-                Ok(Chunk::Tokens {
-                    total,
-                    thinking: thought,
-                }) => tokens = Some((total, thought)),
+                Ok(Chunk::Usage(said)) => {
+                    usage = said;
+                    // The engine says what was sent before it writes anything, so this is how big
+                    // the conversation is from the start of each request.
+                    if let Some(input) = said.input {
+                        progress.context = Some(
+                            input
+                                + said.cache_write.unwrap_or(0)
+                                + said.cache_read.unwrap_or(0)
+                                + said.output.unwrap_or(0),
+                        );
+                    }
+                }
                 Ok(Chunk::Done) => break,
                 Err(error) => {
                     // Whatever arrived before the error is still worth keeping, so it is sent
@@ -295,7 +317,8 @@ impl AiStreamer {
                     self.send(
                         Streamed::builder()
                             .delta(delta)
-                            .tokens(progress.tokens(tokens))
+                            .usage(progress.usage(&usage))
+                            .context(progress.context)
                             .duration(progress.started.elapsed())
                             .done(true)
                             .error(Some(error.to_string()))
@@ -306,20 +329,21 @@ impl AiStreamer {
             }
         }
 
-        progress.tokens = progress.tokens(tokens);
+        progress.usage = progress.usage(&usage);
         progress.said |= said;
 
         if !delta.is_empty() {
             self.send(
                 Streamed::builder()
                     .delta(delta)
-                    .tokens(progress.tokens)
+                    .usage(progress.usage)
+                    .context(progress.context)
                     .duration(progress.started.elapsed())
                     .build(),
             );
         }
 
-        return Some((stream.into_reply(), tokens));
+        return Some((stream.into_reply(), usage));
     }
 
     /// Take note that the reply failed.

@@ -8,3 +8,6 @@ pub use input::{Effect as InputEffect, Event as InputEvent, Input, Props as Inpu
 
 mod transcript;
 pub use transcript::{Effect as TranscriptEffect, Event as TranscriptEvent, Transcript};
+
+mod usage_summary;
+use usage_summary::UsageSummary;

@@ -11,7 +11,7 @@ use crate::ai_streamer::{AiStreamer, Record, Streamed};
 use crate::editor::{EditorHandle, FileEdit, TextEdit};
 use crate::tools::{ToolContext, Toolbox};
 
-use ai_client::{AiClient, Message, Role, Thought, ToolDefinition};
+use ai_client::{AiClient, Effort, Message, Role, Thought, ToolDefinition};
 use embedder::{Embedder, MODEL_ID};
 use insh_db::{chats, turns, DbConnPool};
 
@@ -123,6 +123,10 @@ pub struct Agent {
     client: AiClient,
     /// What the inference engine is told about how to answer.
     instructions: Option<String>,
+    /// How hard the inference engine thinks when the chat does not say, or nothing to leave it up
+    /// to the engine.
+    #[builder(default)]
+    effort: Option<Effort>,
     /// The tools the agent can use.
     toolbox: Arc<Toolbox>,
     /// What the tools know about the agent.
@@ -250,6 +254,7 @@ impl Agent {
             .context(self.context.clone())
             .stopped(self.stopped.clone())
             .recorder(recorder)
+            .effort(self.effort())
             .build();
         let client: AiClient = self.client.clone();
         let messages: Vec<Message> = self.messages.clone();
@@ -280,6 +285,21 @@ impl Agent {
             }
         }
         self.set_status(AgentStatus::Waiting);
+    }
+
+    /// Return how hard the inference engine thinks, which is what the chat says, or what the agent
+    /// was configured with when it says nothing.
+    ///
+    /// NOTE: It is read for every turn, since it can be changed between them.
+    fn effort(&self) -> Option<Effort> {
+        let chat: Option<Effort> = match chats::effort(&self.db_conn_pool, self.chat_id) {
+            Ok(effort) => effort.as_deref().and_then(Effort::of_name),
+            Err(error) => {
+                log::error!("Failed to read the effort of the chat: {}", error);
+                None
+            }
+        };
+        return chat.or(self.effort);
     }
 
     /// Return what takes note of each request the reply to what was said takes, once the turn has
@@ -364,12 +384,17 @@ impl Agent {
             .iter()
             .map(|call| call.name.len() + call.input.to_string().len())
             .sum();
+        let used: usize = message
+            .server_tool_uses
+            .iter()
+            .map(|used| used.input.to_string().len() + used.result.to_string().len())
+            .sum();
         let results: usize = message
             .tool_results
             .iter()
             .map(|result| result.content.len())
             .sum();
-        return message.content.len() + thoughts + calls + results;
+        return message.content.len() + thoughts + used + calls + results;
     }
 
     /// Take note of what the agent is doing.

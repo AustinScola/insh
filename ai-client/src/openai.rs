@@ -6,6 +6,7 @@ use super::error::ChatError;
 use super::message::Message;
 use super::sse::SseEvent;
 use super::tool::ToolChoice;
+use super::usage::Usage;
 
 use serde_json::{json, Value};
 
@@ -57,6 +58,10 @@ impl OpenAi {
             if options.tool_choice == ToolChoice::None {
                 body["tool_choice"] = json!("none");
             }
+        }
+
+        if let Some(effort) = options.effort {
+            body["reasoning_effort"] = json!(effort.name());
         }
 
         return body;
@@ -195,18 +200,28 @@ impl OpenAi {
         // Engines which are asked to say how many tokens a reply came to put it in the last piece
         // of it. The ones which are not asked leave it out, which is why this is not required.
         if let Some(usage) = value.get("usage") {
-            if let Some(total) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                let thinking: u64 = usage
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
+            let count = |value: &Value, name: &str| -> Option<usize> {
+                value
+                    .get(name)
                     .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                    .map(|count| count as usize)
+            };
+            let prompt: Option<usize> = count(usage, "prompt_tokens");
+            let cached: Option<usize> = usage
+                .get("prompt_tokens_details")
+                .and_then(|details| count(details, "cached_tokens"));
 
-                deltas.push(Delta::Tokens {
-                    total: total as usize,
-                    thinking: thinking as usize,
-                });
-            }
+            deltas.push(Delta::Usage(Usage {
+                // What was read from the cache is counted in what was sent here, where Anthropic
+                // counts the two apart, so it is taken out to say the same thing either way.
+                input: prompt.map(|prompt| prompt.saturating_sub(cached.unwrap_or(0))),
+                cache_write: None,
+                cache_read: cached,
+                output: count(usage, "completion_tokens"),
+                thinking: usage
+                    .get("completion_tokens_details")
+                    .and_then(|details| count(details, "reasoning_tokens")),
+            }));
         }
 
         return Ok(deltas);

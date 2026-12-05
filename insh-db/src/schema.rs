@@ -28,6 +28,7 @@ diesel::table! {
         updated -> Timestamptz,
         parent -> Nullable<Int8>,
         origin -> Nullable<Text>,
+        effort -> Nullable<Text>,
     }
 }
 
@@ -53,6 +54,9 @@ diesel::table! {
         thinking_tokens -> Nullable<Int8>,
         duration_ms -> Int8,
         created -> Timestamptz,
+        input_tokens -> Nullable<Int8>,
+        cache_write_tokens -> Nullable<Int8>,
+        cache_read_tokens -> Nullable<Int8>,
     }
 }
 
@@ -80,14 +84,27 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    chat_server_tool_uses (id) {
+        id -> Int8,
+        round_id -> Int8,
+        call_id -> Text,
+        name -> Text,
+        input -> Jsonb,
+        result -> Jsonb,
+    }
+}
+
 diesel::joinable!(chat_messages -> chats (chat_id));
 diesel::joinable!(chat_turns -> chats (chat_id));
 diesel::joinable!(chat_rounds -> chat_turns (turn_id));
 diesel::joinable!(chat_thoughts -> chat_rounds (round_id));
 diesel::joinable!(chat_tool_calls -> chat_rounds (round_id));
+diesel::joinable!(chat_server_tool_uses -> chat_rounds (round_id));
 diesel::allow_tables_to_appear_in_same_query!(
     chat_messages,
     chat_rounds,
+    chat_server_tool_uses,
     chat_thoughts,
     chat_tool_calls,
     chat_turns,

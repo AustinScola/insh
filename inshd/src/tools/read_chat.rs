@@ -36,6 +36,10 @@ struct Input {
 impl ToolInput for Input {}
 
 impl Tool for ReadChat {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

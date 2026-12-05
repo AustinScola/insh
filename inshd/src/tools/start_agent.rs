@@ -44,6 +44,10 @@ struct Input {
 impl ToolInput for Input {}
 
 impl Tool for StartAgent {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }

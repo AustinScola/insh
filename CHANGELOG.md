@@ -1,10 +1,18 @@
 # Changelog
 
+## 0.7.2
+- Add `r` to rename an Inshie conversations.
+- Maintain selection when deleting a conversation in the Inshie conversation history.
+- Improve Inshie styling.
+- Improve Inshie token efficiency.
+- Add `/` commands to Inshie.
+- Tweak editor commands.
+
 ## 0.7.1
 - Add a `dir` command.
 
 ## 0.7.0
-- Make inshie into a harness.
+- Make Inshie into a harness.
 
 ## 0.6.11
 - Add an editor.
@@ -29,7 +37,7 @@
 - Improve styling.
 
 ## 0.6.8
-- Fix inshie on MacOS.
+- Fix Inshie on MacOS.
 
 ## 0.6.7
 - Fix pasting into the text input.
