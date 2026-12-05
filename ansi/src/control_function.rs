@@ -302,15 +302,11 @@ impl From<&ControlFunction> for Vec<u8> {
             ControlFunction::RequestCursorPosition => {
                 ControlFunction::control_sequence(None, &[Some(6)], b'n')
             }
+            // NOTE: Both numbers are always written, even when they are the defaults. A program
+            // reading the reply looks for both of them, and `CSI R` on its own is what a terminal
+            // sends for F3.
             ControlFunction::CursorPositionReport { row, column } => {
-                ControlFunction::control_sequence(
-                    None,
-                    &[
-                        ControlFunction::omit(*row, COUNT),
-                        ControlFunction::omit(*column, COUNT),
-                    ],
-                    b'R',
-                )
+                ControlFunction::control_sequence(None, &[Some(*row), Some(*column)], b'R')
             }
 
             ControlFunction::EraseInDisplay(erase) => ControlFunction::control_sequence(
@@ -1155,6 +1151,7 @@ mod tests {
     #[test_case(b"\x1b[200m"; "a rendition which is not known")]
     #[test_case(b"\x1b[6n"; "asking where the cursor is")]
     #[test_case(b"\x1b[10;20R"; "reporting where the cursor is")]
+    #[test_case(b"\x1b[1;1R"; "reporting that the cursor is in the first row and column")]
     #[test_case(b"\x1b[s"; "saving where the cursor is")]
     #[test_case(b"\x1b7"; "saving the cursor")]
     #[test_case(b"\x1bc"; "resetting the terminal")]

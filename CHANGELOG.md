@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3
+- Fix handling of cursor position in terminal emulator alternative screens causing crashes.
+- Add handling of the device status report ANSI escape code in terminal panes.
+
 ## 0.7.2
 - Add `r` to rename an Inshie conversations.
 - Maintain selection when deleting a conversation in the Inshie conversation history.
