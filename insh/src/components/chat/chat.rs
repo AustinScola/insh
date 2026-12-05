@@ -387,7 +387,9 @@ mod chat {
                         messages,
                         error: params.error().cloned(),
                     });
-                    None
+                    self.state.perform(Action::Shown {
+                        usage: params.usage().cloned(),
+                    })
                 }
                 ResponseParams::Chat(params) => {
                     self.transcript.handle(TranscriptEvent::Delta {
@@ -397,10 +399,7 @@ mod chat {
                     });
                     self.state.perform(Action::Replying {
                         uuid,
-                        tokens: params.tokens(),
-                        thinking_tokens: params.thinking_tokens(),
-                        thinking: params.thinking(),
-                        duration: params.duration(),
+                        usage: params.usage().cloned(),
                     });
                     self.transcript.handle(TranscriptEvent::Thinking {
                         uuid,
@@ -455,8 +454,7 @@ pub use effect::Effect;
 
 /// Contains the [`Action`] enum.
 mod action {
-    use std::time::Duration;
-
+    use insh_api::ChatUsage;
     use rend::Size;
     use uuid::Uuid;
 
@@ -481,14 +479,8 @@ mod action {
         Replying {
             /// The unique identifier of the request the reply is to.
             uuid: Uuid,
-            /// How many tokens the reply came to, once the inference engine has said.
-            tokens: Option<usize>,
-            /// How many of them were the engine thinking rather than answering.
-            thinking_tokens: Option<usize>,
-            /// Whether the engine is thinking rather than answering.
-            thinking: bool,
-            /// How long the reply has been coming.
-            duration: Duration,
+            /// How many tokens the whole chat has come to so far, when the daemon could say.
+            usage: Option<ChatUsage>,
         },
         /// A reply finished.
         Replied {
@@ -504,6 +496,11 @@ mod action {
             /// The request for what was said in it.
             uuid: Uuid,
         },
+        /// What was said in a past chat which was opened arrived.
+        Shown {
+            /// How many tokens the chat came to, when the daemon could say.
+            usage: Option<ChatUsage>,
+        },
         /// A new chat was started.
         New,
     }
@@ -513,14 +510,15 @@ use action::Action;
 /// Contains the [`State`] struct.
 mod state {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
+    use super::super::UsageSummary;
     use super::THINKING_WORDS;
 
     use super::{Action, Effect, Props};
     use crate::components::common::FooterInfo;
     use crate::stateful::Stateful;
 
+    use insh_api::ChatUsage;
     use rend::Size;
     use uuid::Uuid;
 
@@ -542,18 +540,11 @@ mod state {
         opening: Option<Uuid>,
         /// The request whose reply is being waited for.
         pending_request: Option<Uuid>,
-        /// Whether anything has been replied yet, so that nothing is said before the first one.
-        replied: bool,
-        /// How many tokens the reply came to, once the inference engine has said.
-        tokens: Option<usize>,
-        /// How many of them were the engine thinking rather than answering.
-        thinking_tokens: Option<usize>,
-        /// Whether the engine is thinking rather than answering.
-        thinking: bool,
+        /// How many tokens the chat has come to, what they cost, and how long it has spent
+        /// replying, once the daemon has said.
+        usage: Option<ChatUsage>,
         /// Which word is used for the thinking of the reply being waited for.
         thinking_word: &'static str,
-        /// How long the reply took, or has been taking.
-        duration: Duration,
     }
 
     impl From<Props> for State {
@@ -567,12 +558,8 @@ mod state {
                 chat_id: None,
                 opening: None,
                 pending_request: None,
-                replied: false,
-                tokens: None,
-                thinking_tokens: None,
-                thinking: false,
+                usage: None,
                 thinking_word: THINKING_WORDS[0],
-                duration: Duration::ZERO,
             }
         }
     }
@@ -617,18 +604,6 @@ mod state {
         pub fn opening(&self) -> Option<Uuid> {
             self.opening
         }
-
-        /// Forget how the last reply came along, since it was to another chat.
-        ///
-        /// What the footer says is about the reply it is next to, so carrying it into a chat which
-        /// has not been replied in yet would say it of the wrong one.
-        fn forget_reply(&mut self) {
-            self.replied = false;
-            self.tokens = None;
-            self.thinking_tokens = None;
-            self.thinking = false;
-            self.duration = Duration::ZERO;
-        }
     }
 
     impl FooterInfo for State {
@@ -636,41 +611,13 @@ mod state {
             self.pending_request.is_some()
         }
 
-        /// Return how the reply is coming along, the same way the searcher says how the searching
-        /// is.
-        fn text(&self) -> String {
-            if !self.replied {
-                return String::new();
-            }
-
-            let seconds: String = format!("({:.2}s)", self.duration.as_secs_f64());
-
-            // How many tokens a reply came to is only known once the engine says, which it does
-            // once, near the end. It is not counted here in the meantime: there is no tokenizer
-            // for these models to count with, so anything shown before then would be a guess.
-            let tokens: String = match self.tokens {
+        /// Return how many tokens the whole chat has come to, what they cost, and how long it has
+        /// spent replying, so that it sits just before the name.
+        fn position(&self) -> String {
+            match &self.usage {
+                Some(usage) => UsageSummary::builder().usage(usage).build().footer(),
                 None => String::new(),
-                Some(tokens) => {
-                    let thinking: String = match self.thinking_tokens {
-                        // The thinking is counted in the total, which is why a short answer can
-                        // come to far more tokens than the words in it.
-                        Some(thought) if thought > 0 => format!(" | {} thinking", thought),
-                        _ => String::new(),
-                    };
-
-                    format!(
-                        "{} token{}{} ",
-                        tokens,
-                        match tokens {
-                            1 => "",
-                            _ => "s",
-                        },
-                        thinking
-                    )
-                }
-            };
-
-            format!("{}{}", tokens, seconds)
+            }
         }
     }
 
@@ -687,35 +634,21 @@ mod state {
                 }
                 Action::Sent { uuid } => {
                     self.pending_request = Some(uuid);
-                    self.replied = true;
-                    self.tokens = None;
-                    self.thinking_tokens = None;
-                    self.thinking = false;
-                    self.duration = Duration::ZERO;
                     // Which word this reply thinks in comes from the request, so that it stays put
                     // for the whole of it rather than changing with every piece which arrives.
                     self.thinking_word =
                         THINKING_WORDS[(uuid.as_u128() % THINKING_WORDS.len() as u128) as usize];
                     None
                 }
-                Action::Replying {
-                    uuid,
-                    tokens,
-                    thinking_tokens,
-                    thinking,
-                    duration,
-                } => {
+                Action::Replying { uuid, usage } => {
                     // A reply to a request which was replaced says nothing about this one.
                     if self.pending_request != Some(uuid) {
                         return None;
                     }
 
-                    if tokens.is_some() {
-                        self.tokens = tokens;
-                        self.thinking_tokens = thinking_tokens;
+                    if usage.is_some() {
+                        self.usage = usage;
                     }
-                    self.thinking = thinking;
-                    self.duration = duration;
                     None
                 }
                 Action::Replied { uuid, chat_id } => {
@@ -734,14 +667,20 @@ mod state {
                     self.chat_id = Some(chat_id);
                     self.opening = Some(uuid);
                     self.pending_request = None;
-                    self.forget_reply();
+                    // What the footer says is about the chat it is under, so it waits for what
+                    // the one which was opened came to rather than saying the last one's.
+                    self.usage = None;
+                    None
+                }
+                Action::Shown { usage } => {
+                    self.usage = usage;
                     None
                 }
                 Action::New => {
                     self.chat_id = None;
                     self.opening = None;
                     self.pending_request = None;
-                    self.forget_reply();
+                    self.usage = None;
                     None
                 }
             }
@@ -752,16 +691,18 @@ use state::State;
 
 #[cfg(test)]
 mod tests {
-    use super::{Chat, Effect, Props};
+    use std::path::PathBuf;
+    use std::time::Duration;
 
+    use super::{Chat, Effect, Props};
     use crate::components::common::{Hover, PaneContentsEvent as Event};
 
-    use insh_api::{ChatResponseParams, Request, RequestParams, Response, ResponseParams};
+    use insh_api::{
+        ChatResponseParams, ChatUsage, Request, RequestParams, Response, ResponseParams,
+    };
     use rend::{Fabric, Size};
     use term::{Key, KeyEvent, KeyMods, TermEvent};
     use til::Component;
-
-    use std::path::PathBuf;
 
     use test_case::test_case;
 
@@ -925,5 +866,67 @@ mod tests {
         chat.handle(press(Key::Char('n'), KeyMods::CONTROL));
 
         assert_eq!(chat.render(size), empty);
+    }
+
+    /// Return the request which typing something and pressing enter makes, if it makes one.
+    fn say(chat: &mut Chat, typed: &str) -> Option<Request> {
+        for character in typed.chars() {
+            chat.handle(press(Key::Char(character), KeyMods::NONE));
+        }
+        match chat.handle(press(Key::CarriageReturn, KeyMods::NONE)) {
+            Some(Effect::Request(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// A command is said to the daemon like anything else, since the daemon is what does it.
+    #[test]
+    fn test_a_command_goes_to_the_daemon() {
+        let mut chat: Chat = chat(Size::new(24, 80));
+
+        let request: Request = say(&mut chat, "/usage").expect("A command has to be sent.");
+
+        match request.params() {
+            RequestParams::Chat(params) => assert_eq!(params.message(), "/usage"),
+            _ => panic!("The request has to be one for a reply."),
+        }
+    }
+
+    /// The footer says what the whole chat has come to once the daemon says.
+    #[test]
+    fn test_the_footer_says_what_the_chat_came_to() {
+        let size: Size = Size::new(24, 80);
+        let mut chat: Chat = chat(size);
+        let request: Request = say(&mut chat, "hi").expect("Saying something has to ask.");
+
+        chat.handle(Event::Response(
+            Response::builder()
+                .uuid(*request.uuid())
+                .last(true)
+                .params(ResponseParams::Chat(
+                    ChatResponseParams::builder()
+                        .chat_id(Some(1))
+                        .usage(Some(
+                            ChatUsage::builder()
+                                .context_tokens(12_345)
+                                .cost(Some(1.5))
+                                .duration(Duration::from_secs(2))
+                                .build(),
+                        ))
+                        .build(),
+                ))
+                .build(),
+        ));
+
+        let fabric: Fabric = chat.render(size);
+        let footer: String = fabric.cells()[size.rows - 1]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            footer.ends_with("12.3k  $1.50  2.0s  inshie"),
+            "The footer was {:?}.",
+            footer
+        );
     }
 }

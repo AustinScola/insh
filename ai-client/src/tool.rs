@@ -14,6 +14,10 @@ pub struct ToolDefinition {
     pub description: String,
     /// The JSON schema of what the tool is given.
     pub input_schema: Value,
+    /// Whether the engine is only told about the tool once it searches for it, where the API can
+    /// search for tools.
+    #[builder(default)]
+    pub deferred: bool,
 }
 
 /// Whether an inference engine is allowed to ask to use a tool.
@@ -60,6 +64,24 @@ pub struct ToolResult {
     /// Whether the tool failed, in which case what it said is why.
     #[builder(default)]
     pub is_error: bool,
+}
+
+/// A tool which an inference engine used itself, kept to be sent back to it.
+///
+/// Anthropic searches for the tools which were deferred itself, and refuses a conversation in
+/// which what came of a search is not sent back as it came.
+#[derive(TypedBuilder, Debug, Clone, PartialEq)]
+pub struct ServerToolUse {
+    /// What the engine calls this use of the tool.
+    #[builder(setter(into))]
+    pub id: String,
+    /// The name of the tool.
+    #[builder(setter(into))]
+    pub name: String,
+    /// What the tool was given.
+    pub input: Value,
+    /// The block which came of it, exactly as the engine sent it.
+    pub result: Value,
 }
 
 /// What an inference engine thought before it answered, kept to be sent back to it.

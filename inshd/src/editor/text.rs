@@ -70,6 +70,18 @@ impl Text {
         };
     }
 
+    /// Return the column of the first character of the line which is not whitespace, or the
+    /// last column a cursor in the mode can be on when the line has none.
+    pub fn first_non_blank(&self, line: usize, mode: EditorMode) -> usize {
+        let column: Option<usize> = self.lines.get(line).and_then(|line| {
+            line.chars()
+                .position(|character| !character.is_whitespace())
+        });
+        return column
+            .unwrap_or(usize::MAX)
+            .min(self.last_column(line, mode));
+    }
+
     /// Return the position moved back to where a cursor in the mode can be.
     pub fn within(&self, at: Position, mode: EditorMode) -> Position {
         let at: Position = self.clamp(at);
@@ -242,6 +254,31 @@ impl Text {
             return Some(Hit::builder().at(at).build());
         }
         return wrapped.map(|at| Hit::builder().at(at).wrapped(true).build());
+    }
+
+    /// Return where every hit of the phrase starts and ends, none of them overlapping, which can
+    /// each go over more than one line.
+    pub fn hits(&self, phrase: &str) -> Vec<(Position, Position)> {
+        if phrase.is_empty() {
+            return Vec::new();
+        }
+
+        let joined: String = self.lines.join("\n");
+        let mut starts: Vec<usize> = Vec::with_capacity(self.lines.len());
+        let mut start: usize = 0;
+        for line in &self.lines {
+            starts.push(start);
+            start += line.len() + 1;
+        }
+        let position = |byte: usize| -> Position {
+            let line: usize = starts.partition_point(|start| *start <= byte) - 1;
+            Position::new(line, joined[starts[line]..byte].chars().count())
+        };
+
+        return joined
+            .match_indices(phrase)
+            .map(|(byte, _)| (position(byte), position(byte + phrase.len())))
+            .collect();
     }
 
     /// Return the position after the one given, counting the end of each line as one, or nothing
@@ -535,5 +572,21 @@ mod tests {
         let hit: Option<Hit> = text.find(phrase, at, forward);
 
         assert_eq!(hit.map(|hit| (hit.at, hit.wrapped)), expected);
+    }
+
+    #[test_case("abc abc", "bc", &[((0, 1), (0, 3)), ((0, 5), (0, 7))]; "on one line")]
+    #[test_case("ab\ncd\nab\ncd", "b\nc", &[((0, 1), (1, 1)), ((2, 1), (3, 1))]; "over lines")]
+    #[test_case("ab\ncd", "ab\n", &[((0, 0), (1, 0))]; "ending with a newline")]
+    #[test_case("aaa", "aa", &[((0, 0), (0, 2))]; "not overlapping")]
+    #[test_case("🙂ab", "ab", &[((0, 1), (0, 3))]; "after a wide character")]
+    #[test_case("abc", "", &[]; "nothing")]
+    fn test_hits(string: &str, phrase: &str, expected: &[((usize, usize), (usize, usize))]) {
+        let text: Text = Text::from(string);
+
+        let expected: Vec<(Position, Position)> = expected
+            .iter()
+            .map(|(start, end)| (Position::new(start.0, start.1), Position::new(end.0, end.1)))
+            .collect();
+        assert_eq!(text.hits(phrase), expected);
     }
 }

@@ -79,6 +79,10 @@ impl ListPanes {
 }
 
 impl Tool for ListPanes {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

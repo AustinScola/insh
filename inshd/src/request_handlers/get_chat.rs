@@ -1,6 +1,8 @@
 //! Handles requests to get the messages of a chat.
+use crate::chat_usage::ChatTally;
+
 use insh_api::{
-    ChatMessage, ChatRole, GetChatRequestParams, GetChatResponseParams, ResponseParams,
+    ChatMessage, ChatRole, ChatUsage, GetChatRequestParams, GetChatResponseParams, ResponseParams,
     ResponseParamsAndLast,
 };
 use insh_db::{chats, DbConnPool};
@@ -62,11 +64,22 @@ impl Iterator for GetChat {
             }
         };
 
+        // NOTE: Failing to read what the chat came to only costs saying it, so the messages are
+        // shown all the same.
+        let usage: Option<ChatUsage> = match ChatTally::read(&self.db_conn_pool, self.chat_id) {
+            Ok(tally) => Some(tally.usage()),
+            Err(error) => {
+                log::error!("{}", error);
+                None
+            }
+        };
+
         return Some(
             ResponseParamsAndLast::builder()
                 .response_params(ResponseParams::GetChat(
                     GetChatResponseParams::builder()
                         .messages(messages)
+                        .usage(usage)
                         .error(error)
                         .build(),
                 ))

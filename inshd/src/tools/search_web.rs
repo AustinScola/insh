@@ -41,6 +41,10 @@ impl SearchWeb {
 }
 
 impl Tool for SearchWeb {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

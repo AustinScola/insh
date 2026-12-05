@@ -530,6 +530,10 @@ impl MultiplexerCommand {
 }
 
 impl Tool for MultiplexerCommand {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         self.command.name()
     }

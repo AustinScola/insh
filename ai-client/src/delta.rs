@@ -1,5 +1,9 @@
 //! What one event of a reply adds to it.
 
+use super::usage::Usage;
+
+use serde_json::Value;
+
 /// What one event of a reply adds to it.
 ///
 /// This is finer than a [`Chunk`](super::chunk::Chunk). Some of it is only worth anything once it
@@ -41,13 +45,25 @@ pub enum Delta {
         /// JSON to append to what the tool is given.
         input: String,
     },
-    /// How many tokens the reply came to.
-    Tokens {
-        /// How many tokens were written in all, thinking included.
-        total: usize,
-        /// How many of them were the engine thinking rather than answering.
-        thinking: usize,
+    /// The start of the engine using a tool itself, whose input comes in pieces after it the way
+    /// a tool call's does.
+    ServerToolUse {
+        /// Which block of the reply it is.
+        index: usize,
+        /// What the engine calls this use of the tool.
+        id: String,
+        /// The name of the tool.
+        name: String,
     },
+    /// What came of the engine using a tool itself.
+    ServerToolResult {
+        /// What the engine calls the use of the tool which this is what came of.
+        id: String,
+        /// The block, exactly as the engine sent it.
+        block: Value,
+    },
+    /// How many tokens the reply came to, as far as the event says.
+    Usage(Usage),
     /// The end of the reply.
     Done,
 }

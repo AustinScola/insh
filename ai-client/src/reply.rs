@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::delta::Delta;
 use super::message::{Message, Role};
-use super::tool::{Thought, ToolCall};
+use super::tool::{ServerToolUse, Thought, ToolCall};
 
 use serde_json::{Map, Value};
 
@@ -22,6 +22,8 @@ pub struct Reply {
     tool_calls: Vec<PartialToolCall>,
     /// Which of the tool calls the pieces with each index go to.
     tool_call_indexes: BTreeMap<usize, usize>,
+    /// The tools which the engine used itself, by block.
+    server_tool_uses: BTreeMap<usize, PartialServerToolUse>,
 }
 
 /// Thinking which is still arriving.
@@ -50,6 +52,19 @@ struct PartialToolCall {
     name: String,
     /// The JSON of what the tool is given, so far.
     input: String,
+}
+
+/// A tool which the engine used itself, which is still arriving.
+#[derive(Debug, Default)]
+struct PartialServerToolUse {
+    /// What the engine calls this use of the tool.
+    id: String,
+    /// The name of the tool.
+    name: String,
+    /// The JSON of what the tool was given, so far.
+    input: String,
+    /// The block which came of it, once it has arrived.
+    result: Option<Value>,
 }
 
 impl Reply {
@@ -81,6 +96,37 @@ impl Reply {
                     },
                 );
             }
+            Delta::ServerToolUse { index, id, name } => {
+                self.server_tool_uses.insert(
+                    *index,
+                    PartialServerToolUse {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        ..PartialServerToolUse::default()
+                    },
+                );
+            }
+            Delta::ServerToolResult { id, block } => {
+                if let Some(used) = self
+                    .server_tool_uses
+                    .values_mut()
+                    .find(|used| used.id == *id)
+                {
+                    used.result = Some(block.clone());
+                }
+            }
+            // NOTE: What a tool the engine used itself was given comes in pieces the same as a
+            // tool call's, and is told apart by its block.
+            Delta::ToolCall {
+                index,
+                input,
+                id: None,
+                ..
+            } if self.server_tool_uses.contains_key(index) => {
+                if let Some(used) = self.server_tool_uses.get_mut(index) {
+                    used.input.push_str(input);
+                }
+            }
             Delta::ToolCall {
                 index,
                 id,
@@ -96,7 +142,7 @@ impl Reply {
                 }
                 call.input.push_str(input);
             }
-            Delta::Thinking { index: None, .. } | Delta::Tokens { .. } | Delta::Done => {}
+            Delta::Thinking { index: None, .. } | Delta::Usage(_) | Delta::Done => {}
         }
     }
 
@@ -179,10 +225,31 @@ impl Reply {
             })
             .collect();
 
+        // NOTE: A tool the engine used itself which nothing came of is left out, since the engine
+        // refuses one sent back without what came of it.
+        let server_tool_uses: Vec<ServerToolUse> = self
+            .server_tool_uses
+            .into_values()
+            .filter_map(|used| {
+                let result: Value = used.result?;
+                let input: Value =
+                    serde_json::from_str(used.input.trim()).unwrap_or(Value::Object(Map::new()));
+                Some(
+                    ServerToolUse::builder()
+                        .id(used.id)
+                        .name(used.name)
+                        .input(input)
+                        .result(result)
+                        .build(),
+                )
+            })
+            .collect();
+
         return Message::builder()
             .role(Role::Assistant)
             .content(self.text)
             .thoughts(thoughts)
+            .server_tool_uses(server_tool_uses)
             .tool_calls(tool_calls)
             .build();
     }
@@ -327,6 +394,49 @@ mod tests {
                     data: "xyz".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn test_a_tool_the_engine_used_itself() {
+        let result: Value = json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1"});
+        let mut reply: Reply = Reply::default();
+        for delta in [
+            Delta::ServerToolUse {
+                index: 0,
+                id: "srvtoolu_1".to_string(),
+                name: "tool_search_tool_regex".to_string(),
+            },
+            Delta::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                input: r#"{"pattern":"pane"}"#.to_string(),
+            },
+            Delta::ServerToolResult {
+                id: "srvtoolu_1".to_string(),
+                block: result.clone(),
+            },
+            Delta::ServerToolUse {
+                index: 2,
+                id: "srvtoolu_2".to_string(),
+                name: "tool_search_tool_regex".to_string(),
+            },
+        ] {
+            reply.add(&delta);
+        }
+
+        let message: Message = reply.into_message();
+
+        assert!(message.tool_calls.is_empty());
+        assert_eq!(
+            message.server_tool_uses,
+            vec![ServerToolUse::builder()
+                .id("srvtoolu_1")
+                .name("tool_search_tool_regex")
+                .input(json!({"pattern": "pane"}))
+                .result(result)
+                .build()]
         );
     }
 }

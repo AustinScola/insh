@@ -408,6 +408,39 @@ pub fn rename(
     return Ok(());
 }
 
+/// Set how hard the inference engine thinks in a chat, or nothing for however hard it is
+/// configured to.
+pub fn set_effort(
+    db_conn_pool: &DbConnPool,
+    chat_id: i64,
+    effort: Option<&str>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    diesel::update(chats::table.filter(chats::id.eq(chat_id)))
+        .set(chats::effort.eq(effort))
+        .execute(&mut connection)?;
+
+    return Ok(());
+}
+
+/// Return how hard the inference engine thinks in a chat, or nothing for however hard it is
+/// configured to.
+pub fn effort(
+    db_conn_pool: &DbConnPool,
+    chat_id: i64,
+) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    let mut connection = db_conn_pool.get()?;
+
+    let effort: Option<Option<String>> = chats::table
+        .select(chats::effort)
+        .filter(chats::id.eq(chat_id))
+        .first(&mut connection)
+        .optional()?;
+
+    return Ok(effort.flatten());
+}
+
 /// Delete a chat and every message in it.
 pub fn delete(db_conn_pool: &DbConnPool, chat_id: i64) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut connection = db_conn_pool.get()?;

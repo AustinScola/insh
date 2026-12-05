@@ -31,8 +31,25 @@ pub enum EditorCall {
         cursor: CursorChoice,
         /// The keys.
         keys: Vec<EditorKey>,
+        /// How many lines either side of the cursor to see afterwards.
+        around: usize,
         /// Where to say what came of it.
         reply_tx: Sender<Result<Glance, String>>,
+    },
+    /// Replace every hit of some text in a file for one of Inshie's cursors.
+    Replace {
+        /// The chat of the agent the cursor is for.
+        agent: i64,
+        /// The file.
+        path: PathBuf,
+        /// The text to replace.
+        old: String,
+        /// What to replace it with.
+        new: String,
+        /// How many lines either side of each replacement to see afterwards.
+        around: usize,
+        /// Where to say what came of it.
+        reply_tx: Sender<Result<Replaced, String>>,
     },
     /// Read the lines of a file, if it is being edited.
     Read {
@@ -105,6 +122,9 @@ pub struct Glance {
     /// Whether the cursor is gone, since a key pressed for it quit.
     #[builder(default)]
     pub closed: bool,
+    /// How many of the keys were left unpressed, when one of them failed.
+    #[builder(default)]
+    pub unpressed: Option<usize>,
     /// The mode of the cursor.
     pub mode: EditorMode,
     /// Where the cursor is.
@@ -123,6 +143,29 @@ pub struct Glance {
     pub lines: Vec<String>,
     /// How many lines the file has.
     pub line_count: usize,
+}
+
+/// What came of replacing some text in a file for one of Inshie's cursors.
+#[derive(Debug, Clone, TypedBuilder)]
+pub struct Replaced {
+    /// How many times the text was replaced.
+    #[builder(default)]
+    pub count: usize,
+    /// The lines around the replacements.
+    #[builder(default)]
+    pub hunks: Vec<Hunk>,
+    /// Why the file was not written, when it was not.
+    #[builder(default)]
+    pub message: Option<String>,
+}
+
+/// Some lines of a file, one after another.
+#[derive(Debug, Clone, PartialEq, Eq, TypedBuilder)]
+pub struct Hunk {
+    /// Which line the first one is.
+    pub top: usize,
+    /// The lines.
+    pub lines: Vec<String>,
 }
 
 /// A file being edited.
@@ -146,13 +189,15 @@ pub struct EditorHandle {
 }
 
 impl EditorHandle {
-    /// Press keys for one of Inshie's cursors in a file, and return what it sees afterwards.
+    /// Press keys for one of Inshie's cursors in a file, and return what it sees afterwards of so
+    /// many lines either side of it.
     pub fn press(
         &self,
         agent: i64,
         path: PathBuf,
         cursor: CursorChoice,
         keys: Vec<EditorKey>,
+        around: usize,
     ) -> Result<Glance, String> {
         let (reply_tx, reply_rx): (Sender<Result<Glance, String>>, Receiver<_>) =
             channel::bounded(1);
@@ -161,6 +206,32 @@ impl EditorHandle {
             path,
             cursor,
             keys,
+            around,
+            reply_tx,
+        })?;
+        return reply_rx
+            .recv()
+            .map_err(|error| format!("Failed to hear back from the editor: {}", error))?;
+    }
+
+    /// Replace every hit of the old text in a file with the new text for Inshie's cursor there,
+    /// and return what came of it along with so many lines either side of each replacement.
+    pub fn replace(
+        &self,
+        agent: i64,
+        path: PathBuf,
+        old: String,
+        new: String,
+        around: usize,
+    ) -> Result<Replaced, String> {
+        let (reply_tx, reply_rx): (Sender<Result<Replaced, String>>, Receiver<_>) =
+            channel::bounded(1);
+        self.send(EditorCall::Replace {
+            agent,
+            path,
+            old,
+            new,
+            around,
             reply_tx,
         })?;
         return reply_rx

@@ -179,6 +179,8 @@ pub enum RequestParams {
     GetChat(GetChatRequestParams),
     /// Delete a chat.
     DeleteChat(DeleteChatRequestParams),
+    /// Rename a chat.
+    RenameChat(RenameChatRequestParams),
 
     /// Edit a file, which goes on being reported on until the cursor is done with.
     Edit(EditRequestParams),
@@ -597,6 +599,90 @@ pub enum ChatSearchMode {
     Both,
 }
 
+/// How many tokens a chat has come to, what they cost, and how long it has spent replying.
+#[derive(Debug, Clone, Default, PartialEq, TypedBuilder, Serialize, Deserialize)]
+pub struct ChatUsage {
+    /// How many tokens the conversation is now, which is what was sent with the last request and
+    /// what came back from it.
+    #[builder(default)]
+    context_tokens: usize,
+    /// How many tokens of what was sent were read without the cache.
+    #[builder(default)]
+    input_tokens: usize,
+    /// How many tokens of what was sent were written to the cache.
+    #[builder(default)]
+    cache_write_tokens: usize,
+    /// How many tokens of what was sent were read from the cache.
+    #[builder(default)]
+    cache_read_tokens: usize,
+    /// How many tokens were written, thinking included.
+    #[builder(default)]
+    output_tokens: usize,
+    /// How many of the tokens written were thinking.
+    #[builder(default)]
+    thinking_tokens: usize,
+    /// How many dollars the tokens cost, when the price of the model is known.
+    #[builder(default)]
+    cost: Option<f64>,
+    /// How long the chat has spent replying.
+    #[builder(default)]
+    duration: Duration,
+}
+
+impl ChatUsage {
+    /// Return how many tokens the conversation is now.
+    pub fn context_tokens(&self) -> usize {
+        self.context_tokens
+    }
+
+    /// Return how many tokens of what was sent were read without the cache.
+    pub fn input_tokens(&self) -> usize {
+        self.input_tokens
+    }
+
+    /// Return how many tokens of what was sent were written to the cache.
+    pub fn cache_write_tokens(&self) -> usize {
+        self.cache_write_tokens
+    }
+
+    /// Return how many tokens of what was sent were read from the cache.
+    pub fn cache_read_tokens(&self) -> usize {
+        self.cache_read_tokens
+    }
+
+    /// Return how many tokens were written, thinking included.
+    pub fn output_tokens(&self) -> usize {
+        self.output_tokens
+    }
+
+    /// Return how many of the tokens written were thinking.
+    pub fn thinking_tokens(&self) -> usize {
+        self.thinking_tokens
+    }
+
+    /// Return how many dollars the tokens cost, when the price of the model is known.
+    pub fn cost(&self) -> Option<f64> {
+        self.cost
+    }
+
+    /// Return how long the chat has spent replying.
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    /// Return how long the chat has spent replying, written out.
+    pub fn time(&self) -> String {
+        let seconds: f64 = self.duration.as_secs_f64();
+        let whole: u64 = seconds as u64;
+
+        match whole {
+            0..60 => format!("{:.1}s", seconds),
+            60..3600 => format!("{}m {}s", whole / 60, whole % 60),
+            _ => format!("{}h {}m", whole / 3600, whole % 3600 / 60),
+        }
+    }
+}
+
 /// Request parameters for finding out whether an AI inference engine is configured.
 #[derive(Debug, TypedBuilder, Serialize, Deserialize)]
 pub struct AiStatusRequestParams {}
@@ -711,6 +797,27 @@ impl DeleteChatRequestParams {
     }
 }
 
+/// Request parameters for renaming a chat.
+#[derive(Debug, TypedBuilder, Serialize, Deserialize)]
+pub struct RenameChatRequestParams {
+    /// Which chat to rename.
+    chat_id: i64,
+    /// What to call it.
+    title: String,
+}
+
+impl RenameChatRequestParams {
+    /// Return which chat to rename.
+    pub fn chat_id(&self) -> i64 {
+        self.chat_id
+    }
+
+    /// Return what to call it.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+}
+
 /// Request parameters for getting information about the database.
 #[derive(Debug, TypedBuilder, Serialize, Deserialize)]
 pub struct DatabaseInfoRequestParams {}
@@ -808,6 +915,8 @@ pub enum ResponseParams {
     GetChat(GetChatResponseParams),
     /// Whether the chat was deleted.
     DeleteChat(DeleteChatResponseParams),
+    /// Whether the chat was renamed.
+    RenameChat(RenameChatResponseParams),
 
     /// What of a file being edited is shown.
     EditorView(EditorViewResponseParams),
@@ -1231,21 +1340,15 @@ pub struct ChatResponseParams {
     /// The text which came since the last piece.
     #[builder(default, setter(into))]
     delta: String,
-    /// How many tokens the reply came to, once the inference engine has said.
+    /// How many tokens the whole chat has come to so far, this reply included, along with what
+    /// they cost and how long the chat has spent replying.
     ///
-    /// Engines say this near the end of a reply rather than as it goes, and some do not say at
-    /// all, so it is not there for every piece.
+    /// It is nothing when there is no chat to say it of, or when reading it failed.
     #[builder(default)]
-    tokens: Option<usize>,
+    usage: Option<ChatUsage>,
     /// Whether the inference engine is thinking rather than answering.
     #[builder(default)]
     thinking: bool,
-    /// How many of those tokens were the engine thinking rather than answering.
-    ///
-    /// A model which thinks before it answers is billed for the thinking as well, which is why a
-    /// one word answer can come to far more tokens than the words in it.
-    #[builder(default)]
-    thinking_tokens: Option<usize>,
     /// What the inference engine is doing other than thinking or answering, like searching the
     /// web.
     #[builder(default)]
@@ -1269,19 +1372,14 @@ impl ChatResponseParams {
         &self.delta
     }
 
-    /// Return how many tokens the reply came to, once the inference engine has said.
-    pub fn tokens(&self) -> Option<usize> {
-        self.tokens
+    /// Return how many tokens the whole chat has come to so far, this reply included.
+    pub fn usage(&self) -> Option<&ChatUsage> {
+        self.usage.as_ref()
     }
 
     /// Return whether the inference engine is thinking rather than answering.
     pub fn thinking(&self) -> bool {
         self.thinking
-    }
-
-    /// Return how many of those tokens were the engine thinking rather than answering.
-    pub fn thinking_tokens(&self) -> Option<usize> {
-        self.thinking_tokens
     }
 
     /// Return what the inference engine is doing other than thinking or answering.
@@ -1342,6 +1440,9 @@ impl SearchChatsResponseParams {
 pub struct GetChatResponseParams {
     /// The messages, the oldest first.
     messages: Vec<ChatMessage>,
+    /// How many tokens the chat has come to, what they cost, and how long it has spent replying.
+    #[builder(default)]
+    usage: Option<ChatUsage>,
     /// What went wrong reading the chat, if anything did.
     ///
     /// A chat which could not be read has no messages, which is the same as one which has nothing
@@ -1354,6 +1455,12 @@ impl GetChatResponseParams {
     /// Return the messages.
     pub fn messages(&self) -> &Vec<ChatMessage> {
         &self.messages
+    }
+
+    /// Return how many tokens the chat has come to, what they cost, and how long it has spent
+    /// replying.
+    pub fn usage(&self) -> Option<&ChatUsage> {
+        self.usage.as_ref()
     }
 
     /// Return what went wrong reading the chat, if anything did.
@@ -1380,5 +1487,49 @@ impl DeleteChatResponseParams {
     /// Return whether the chat was deleted.
     pub fn deleted(&self) -> bool {
         self.deleted
+    }
+}
+
+/// Response parameters for whether a chat was renamed.
+#[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
+pub struct RenameChatResponseParams {
+    /// Which chat it was asked to rename.
+    chat_id: i64,
+    /// What it was asked to call it.
+    title: String,
+    /// Whether the chat was renamed.
+    renamed: bool,
+}
+
+impl RenameChatResponseParams {
+    /// Return which chat it was asked to rename.
+    pub fn chat_id(&self) -> i64 {
+        self.chat_id
+    }
+
+    /// Return what it was asked to call it.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Return whether the chat was renamed.
+    pub fn renamed(&self) -> bool {
+        self.renamed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use test_case::test_case;
+
+    #[test_case(Duration::from_millis(1234), "1.2s"; "seconds")]
+    #[test_case(Duration::from_secs(63), "1m 3s"; "minutes")]
+    #[test_case(Duration::from_secs(3720), "1h 2m"; "hours")]
+    fn test_chat_usage_time(duration: Duration, expected: &str) {
+        let usage: ChatUsage = ChatUsage::builder().duration(duration).build();
+
+        assert_eq!(usage.time(), expected);
     }
 }

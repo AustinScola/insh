@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "insh"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ansi",
  "bitflags",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "inshd"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ai-client",
  "ansi",

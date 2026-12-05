@@ -37,6 +37,10 @@ impl FetchWeb {
 }
 
 impl Tool for FetchWeb {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

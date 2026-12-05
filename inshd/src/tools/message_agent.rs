@@ -38,6 +38,10 @@ struct Input {
 impl ToolInput for Input {}
 
 impl Tool for MessageAgent {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }

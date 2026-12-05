@@ -35,11 +35,15 @@ pub struct ResponseHandler {
     #[builder(setter(skip), default)]
     request_to_client: HashMap<Uuid, Uuid>,
     /// A map from client UUID to unix stream.
+    ///
+    /// NOTE: A client which has gone away has no stream, but is still known about until every
+    /// request it made is over, so that what is left of the responses to them is dropped rather
+    /// than written to a socket which nothing is reading.
     #[builder(setter(skip), default)]
     client_streams: HashMap<Uuid, UnixStream>,
-    /// How many responses have been handled for each client.
+    /// How many requests of each client have had their last response.
     #[builder(setter(skip), default)]
-    client_to_num_handled_responses: HashMap<Uuid, usize>,
+    client_to_num_finished_requests: HashMap<Uuid, usize>,
     /// A map from client UUID to the total number of requests the client made before
     /// disconnecting.
     #[builder(setter(skip), default)]
@@ -133,39 +137,47 @@ impl ResponseHandler {
                         );
                     }
 
-                    // If this is the last response then remove the request from the map.
+                    if !self.client_to_num_finished_requests.contains_key(&client_uuid) {
+                        if log {
+                            log::warn!("Have not received client stream for client {} yet.", client_uuid);
+                        }
+                        loop {
+                            let new_client: Client = self.new_clients_rx.recv().unwrap();
+                            let found: bool = new_client.uuid == client_uuid;
+                            self.handle_new_client(new_client);
+                            if found {
+                                break;
+                            }
+                        }
+                    }
+
+                    // If this is the last response then the request is over.
                     if response.last() {
                         self.request_to_client.remove(response_uuid);
+                        if let Some(finished) = self.client_to_num_finished_requests.get_mut(&client_uuid) {
+                            *finished += 1;
+                        }
                     }
 
                     // Get the client stream.
                     if log {
                         log::debug!("Gettings stream for client {}...", client_uuid);
                     }
+                    // NOTE: A reply goes on after the client which asked for it has gone away, and
+                    // what is left of it has nowhere to go.
                     let stream: &mut UnixStream = match self.client_streams.get_mut(&client_uuid) {
                         Some(stream) => stream,
                         None => {
                             if log {
-                                log::warn!("Have not received client stream for client {} yet.", client_uuid);
+                                log::debug!("Dropping response {} since client {} is gone.", response_uuid, client_uuid);
                             }
-                            loop {
-                                let new_client: Client = self.new_clients_rx.recv().unwrap();
-                                let found: bool = new_client.uuid == client_uuid;
-                                self.handle_new_client(new_client);
-                                if found {
-                                    break self.client_streams.get_mut(&client_uuid).unwrap();
-                                }
-                            }
+                            self.maybe_cleanup_client(&client_uuid);
+                            continue;
                         },
                     };
                     if log {
                         log::debug!("Successfully got the stream for client {}.", client_uuid);
                     }
-
-                    // Increment the number of handled responses for the client.
-                    let mut handled_responses: usize = *self.client_to_num_handled_responses.get(&client_uuid).unwrap();
-                    handled_responses += 1;
-                    self.client_to_num_handled_responses.insert(client_uuid, handled_responses);
 
                     // Serialize the response.
                     // TODO: Re-use the response buffer.
@@ -189,6 +201,7 @@ impl ResponseHandler {
                         if log {
                             log::error!("Failed to write length: {}", error);
                         }
+                        self.client_streams.remove(&client_uuid);
                         self.maybe_cleanup_client(&client_uuid);
                         continue
                     };
@@ -202,6 +215,7 @@ impl ResponseHandler {
                         if log {
                             log::error!("Failed to write response: {}", error);
                         }
+                        self.client_streams.remove(&client_uuid);
                         self.maybe_cleanup_client(&client_uuid);
                         continue
                     }
@@ -209,7 +223,7 @@ impl ResponseHandler {
                         log::debug!("Sent the response.");
                     }
 
-                    // If the client disconnected, and all responses have now been handled, then
+                    // If the client disconnected, and all its requests are now over, then
                     // remove the client from the state.
                     self.maybe_cleanup_client(&client_uuid);
 
@@ -228,8 +242,8 @@ impl ResponseHandler {
 
                     let client_uuid: &Uuid = &disconnected_client.client_uuid;
 
-                    let handled_responses: usize = match self.client_to_num_handled_responses.get(client_uuid) {
-                        Some(handled_responses) => *handled_responses,
+                    let finished_requests: usize = match self.client_to_num_finished_requests.get(client_uuid) {
+                        Some(finished_requests) => *finished_requests,
                         None => {
                             log::warn!("Have not received initial client info about the disconnected client yet.");
                             loop {
@@ -243,16 +257,19 @@ impl ResponseHandler {
                         }
                     };
 
-                    // If all of the responses for the client have already been handled, then remove
+                    // Nothing more can be written to a client which has gone away.
+                    self.client_streams.remove(client_uuid);
+
+                    // If all of the requests of the client are already over, then remove
                     // information about the client from the state.
-                    if handled_responses == disconnected_client.num_requests {
+                    if finished_requests == disconnected_client.num_requests {
                         self.cleanup_client(client_uuid);
                         continue;
                     }
 
-                    // If not all the responses for the client have been handled, then save the
-                    // number of total requests the client made. When all the responses have been
-                    // handled, information about the client will be removed from the state.
+                    // If not all the requests of the client are over, then save the number of total
+                    // requests the client made. When all of them are over, information about the
+                    // client will be removed from the state.
                     self.client_to_num_total_requests.insert(*client_uuid, disconnected_client.num_requests);
                 }
             }
@@ -267,24 +284,25 @@ impl ResponseHandler {
             uuid: client_uuid,
             stream,
         } = client;
-        self.client_to_num_handled_responses.insert(client_uuid, 0);
+        self.client_to_num_finished_requests.insert(client_uuid, 0);
         self.client_streams.insert(client_uuid, stream);
     }
 
     /// Remove a client from the state.
     fn cleanup_client(&mut self, client_uuid: &Uuid) {
-        self.client_to_num_handled_responses.remove(client_uuid);
+        self.client_to_num_finished_requests.remove(client_uuid);
+        self.client_to_num_total_requests.remove(client_uuid);
         self.client_streams.remove(client_uuid);
     }
 
-    /// Cleanup the client if all its responses have been handled.
+    /// Cleanup the client if it has gone away and all its requests are over.
     fn maybe_cleanup_client(&mut self, client_uuid: &Uuid) {
-        let handled_responses = self
-            .client_to_num_handled_responses
-            .get(client_uuid)
-            .unwrap();
+        let finished_requests = match self.client_to_num_finished_requests.get(client_uuid) {
+            Some(finished_requests) => finished_requests,
+            None => return,
+        };
         if let Some(total_requests) = self.client_to_num_total_requests.get(client_uuid) {
-            if total_requests == handled_responses {
+            if total_requests == finished_requests {
                 self.cleanup_client(client_uuid);
             }
         }

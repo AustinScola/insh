@@ -62,6 +62,31 @@ mod chats {
             self.offset = 0;
         }
 
+        /// Show some chats in place of the ones which are shown, keeping where in the list it is.
+        ///
+        /// The chats are asked for again when one is deleted, and the selection stays on the same
+        /// row rather than going back to the top, so the chat after the deleted one is selected.
+        pub fn replace(&mut self, entries: Vec<Entry>) {
+            self.selected = match entries.is_empty() {
+                true => None,
+                false => Some(self.selected.unwrap_or(0).min(entries.len() - 1)),
+            };
+            // The list is kept filling the screen when the chats near the end of it are deleted.
+            self.offset = self.offset.min(entries.len().saturating_sub(self.rows));
+            self.entries = entries;
+            self.scroll_to_selected();
+        }
+
+        /// Change what a chat in the list is called.
+        ///
+        /// The chats are not asked for again when one is renamed, so this is what keeps the list
+        /// saying what the chat is called now.
+        pub fn rename(&mut self, chat_id: i64, title: String) {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == chat_id) {
+                entry.title = title;
+            }
+        }
+
         /// Take note of how many rows the list has.
         pub fn resize(&mut self, rows: usize) {
             self.rows = rows;
@@ -71,6 +96,11 @@ mod chats {
         /// Return which of the shown rows is selected, if one is.
         pub fn selected_row(&self) -> Option<usize> {
             Some(self.selected?.saturating_sub(self.offset))
+        }
+
+        /// Return how many rows the list has.
+        pub fn rows(&self) -> usize {
+            self.rows
         }
 
         /// Return which chat is selected, if one is.
@@ -285,6 +315,7 @@ pub use chats::{Chats, Movement};
 
 /// Contains the [`History`] component.
 mod history {
+    use super::super::{Rename, Renaming};
     use super::{Chats, Effect, Entry, Movement};
     use crate::components::common::{Footer, FooterProps, Hover, PaneContentsEvent as Event};
 
@@ -311,10 +342,15 @@ mod history {
         chats: Chats,
         /// Whether a `d` has been pressed and is waiting for the second one which deletes a chat.
         deleting: bool,
+        /// Renaming the chats.
+        rename: Rename,
         /// The request for the chats which was made last.
         ///
         /// NOTE: Every pane is told about every response, and these are the only chats wanted here.
         listing: Option<Uuid>,
+        /// Whether the chats which were asked for last replace the ones shown rather than being
+        /// shown from the top.
+        relisting: bool,
         /// The request to delete a chat which was made last.
         deletion: Option<Uuid>,
         /// Whether what is typed goes to some pane other than the one this is in.
@@ -338,6 +374,7 @@ mod history {
             match event {
                 Event::SetFocus { focused } => {
                     self.pane_unfocused = !focused;
+                    self.rename.set_pane_focus(focused);
                     None
                 }
                 Event::Response(response) => self.handle_response(response),
@@ -345,8 +382,13 @@ mod history {
                     self.chats.resize(size.rows.saturating_sub(FOOTER_ROWS));
                     None
                 }
-                Event::TermEvent(TermEvent::KeyEvent(key_event)) => self.handle_key(key_event),
                 Event::TermEvent(TermEvent::Mouse(mouse_event)) => self.handle_mouse(mouse_event),
+                // What is typed while a chat is being renamed goes into the new name rather
+                // than to the list, so it is looked for before the keys the list responds to.
+                Event::TermEvent(term_event) if self.rename.is_active() => {
+                    self.handle_rename(term_event)
+                }
+                Event::TermEvent(TermEvent::KeyEvent(key_event)) => self.handle_key(key_event),
                 Event::TermEvent(_) => None,
             }
         }
@@ -356,36 +398,60 @@ mod history {
                 return Fabric::new(size);
             }
 
-            let footer_props = FooterProps::builder()
-                .name(self.name())
-                .info(&self.chats)
-                .build();
-            let footer: Fabric = Footer::new(footer_props).render(Size::new(1, size.columns));
+            // The bar along the bottom is what the new name for a chat is typed into, so while one
+            // is being renamed it says that rather than where you are in the list.
+            let bottom: Fabric = match self.rename.render(Size::new(1, size.columns)) {
+                Some(bar) => bar,
+                None => {
+                    let footer_props = FooterProps::builder()
+                        .name(self.name())
+                        .info(&self.chats)
+                        .build();
+                    Footer::new(footer_props).render(Size::new(1, size.columns))
+                }
+            };
 
             if size.rows == FOOTER_ROWS {
-                return footer;
+                return bottom;
             }
 
+            // What is typed goes into the new name while a chat is being renamed, so the list is
+            // left the color of what does not have it.
             let list: Fabric = self.chats.render(
                 Size::new(size.rows - FOOTER_ROWS, size.columns),
-                !self.pane_unfocused,
+                !self.pane_unfocused && !self.rename.is_active(),
             );
-            list.quilt_bottom(footer)
+            list.quilt_bottom(bottom)
         }
     }
 
     impl History {
-        /// Return where in it looking back through it starts, which is the start of the selected
-        /// chat.
+        /// Return where in it looking back through it starts, which is the end of the new name
+        /// for a chat while one is being renamed, and otherwise the start of the selected chat.
         pub fn copy_start(&self) -> Option<Location> {
+            if let Some(end) = self.rename.end() {
+                // The new name is typed into the bar along the bottom, which is below the list.
+                return Some(
+                    Location::builder()
+                        .row(self.chats.rows())
+                        .column(end)
+                        .build(),
+                );
+            }
+
             let row: usize = self.chats.selected_row()?;
             Some(Location::builder().row(row).column(0).build())
         }
 
         /// Return how the row is shown as being under the mouse when it is.
         ///
-        /// Only a row with a chat in it is, since pressing on any other does nothing.
+        /// Only a row with a chat in it is, since pressing on any other does nothing, and none of
+        /// them is while a chat is being renamed, since pressing on one only calls that off.
         pub fn hovers(&self, row: usize) -> Option<Hover> {
+            if self.rename.is_active() {
+                return None;
+            }
+
             self.chats
                 .hovers(row, !self.pane_unfocused)
                 .then_some(Hover::Text)
@@ -399,6 +465,7 @@ mod history {
                 ))
                 .build();
             self.listing = Some(*request.uuid());
+            self.relisting = false;
 
             request
         }
@@ -438,6 +505,7 @@ mod history {
                 (Key::Char('q'), KeyMods::CONTROL) => Some(Effect::Quit),
                 (Key::Char('n'), KeyMods::NONE) => Some(Effect::New),
                 (Key::Char('/'), KeyMods::NONE) => Some(Effect::Search),
+                (Key::Char('r'), KeyMods::NONE) => self.rename(),
                 (Key::CarriageReturn, _) | (Key::Char('l'), KeyMods::NONE) => {
                     let entry: &Entry = self.chats.selected()?;
                     Some(Effect::Open { id: entry.id })
@@ -446,8 +514,33 @@ mod history {
             }
         }
 
+        /// Start renaming the selected chat.
+        fn rename(&mut self) -> Option<Effect> {
+            let entry: &Entry = match self.chats.selected() {
+                Some(entry) => entry,
+                None => return Some(Effect::Bell),
+            };
+
+            self.rename.start(entry.id);
+
+            None
+        }
+
+        /// Handle something typed into the box which the new name for a chat goes in.
+        fn handle_rename(&mut self, term_event: TermEvent) -> Option<Effect> {
+            match self.rename.handle(term_event) {
+                Renaming::Nothing | Renaming::Cancelled => None,
+                Renaming::Renamed(request) => Some(Effect::Request(request)),
+                Renaming::Bell => Some(Effect::Bell),
+            }
+        }
+
         /// Handle something done with the mouse.
         fn handle_mouse(&mut self, mouse_event: MouseEvent) -> Option<Effect> {
+            if self.rename.handle_mouse(&mouse_event) {
+                return None;
+            }
+
             // Pressing or scrolling calls off a delete, the same as typing anything does, since
             // either can change which chat is selected.
             if matches!(
@@ -483,9 +576,18 @@ mod history {
                 ResponseParams::ListChats(params) => params,
                 // A chat which was deleted is still in the list until it is asked for again.
                 ResponseParams::DeleteChat(params) => {
-                    return match params.deleted() {
-                        true => Some(Effect::Request(self.list())),
-                        false => Some(Effect::Bell),
+                    if !params.deleted() {
+                        return Some(Effect::Bell);
+                    }
+
+                    let request: Request = self.list();
+                    self.relisting = true;
+                    return Some(Effect::Request(request));
+                }
+                ResponseParams::RenameChat(params) => {
+                    return match self.rename.handle_response(uuid, params, &mut self.chats) {
+                        Some(Renaming::Bell) => Some(Effect::Bell),
+                        _ => None,
                     };
                 }
                 _ => {
@@ -495,16 +597,18 @@ mod history {
                 }
             };
 
-            self.chats.show(
-                params
-                    .chats()
-                    .iter()
-                    .map(|chat| Entry {
-                        id: chat.id(),
-                        title: chat.title().to_string(),
-                    })
-                    .collect(),
-            );
+            let entries: Vec<Entry> = params
+                .chats()
+                .iter()
+                .map(|chat| Entry {
+                    id: chat.id(),
+                    title: chat.title().to_string(),
+                })
+                .collect();
+            match self.relisting {
+                true => self.chats.replace(entries),
+                false => self.chats.show(entries),
+            }
 
             None
         }
@@ -539,23 +643,24 @@ pub use effect::Effect;
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::History;
     use super::{Chats, Effect, Entry, Movement};
-
+    use crate::color::Color;
     use crate::components::common::{Hover, PaneContentsEvent as Event};
 
+    use ansi::Color as AnsiColor;
     use insh_api::{
-        Chat, DeleteChatResponseParams, ListChatsResponseParams, RequestParams, Response,
-        ResponseParams,
+        Chat, DeleteChatResponseParams, ListChatsResponseParams, RenameChatResponseParams, Request,
+        RequestParams, Response, ResponseParams,
     };
     use rend::{Fabric, Size};
     use term::{Key, KeyEvent, KeyMods, MouseButton, MouseEvent, MouseEventKind, TermEvent};
     use til::Component;
 
-    use std::path::PathBuf;
-    use uuid::Uuid;
-
     use test_case::test_case;
+    use uuid::Uuid;
 
     /// Return a list of the given number of chats, with the given number of rows to show them in.
     fn chats(count: usize, rows: usize) -> Chats {
@@ -570,6 +675,51 @@ mod tests {
                 .collect(),
         );
         chats
+    }
+
+    /// Return the given number of chats, without the one with the given id.
+    fn entries_without(count: usize, deleted: i64) -> Vec<Entry> {
+        (0..count)
+            .map(|number| Entry {
+                id: number as i64,
+                title: number.to_string(),
+            })
+            .filter(|entry| entry.id != deleted)
+            .collect()
+    }
+
+    /// The selection stays where it was when a chat is deleted, landing on the chat after it.
+    #[test]
+    fn test_deleting_a_chat_keeps_the_selection() {
+        let mut chats = chats(20, 5);
+        down(&mut chats, 7);
+
+        chats.replace(entries_without(20, 7));
+
+        assert_eq!(chats.selected().map(|entry| entry.id), Some(8));
+        assert_eq!(chats.selected_row(), Some(4));
+    }
+
+    /// Deleting the last chat selects the one which is last now.
+    #[test]
+    fn test_deleting_the_last_chat_selects_the_one_before_it() {
+        let mut chats = chats(20, 5);
+        down(&mut chats, 19);
+
+        chats.replace(entries_without(20, 19));
+
+        assert_eq!(chats.selected().map(|entry| entry.id), Some(18));
+        assert_eq!(chats.selected_row(), Some(4));
+    }
+
+    /// Deleting the only chat leaves nothing selected.
+    #[test]
+    fn test_deleting_the_only_chat_selects_nothing() {
+        let mut chats = chats(1, 5);
+
+        chats.replace(Vec::new());
+
+        assert!(chats.selected().is_none());
     }
 
     /// Move down the list the given number of times.
@@ -854,5 +1004,118 @@ mod tests {
         let fabric: Fabric = History::new(size).render(size);
 
         assert_eq!(fabric.size(), size);
+    }
+
+    /// Return the response to a request to rename a chat.
+    fn renamed_response(uuid: Uuid, title: &str) -> Event {
+        Event::Response(
+            Response::builder()
+                .uuid(uuid)
+                .params(ResponseParams::RenameChat(
+                    RenameChatResponseParams::builder()
+                        .chat_id(7)
+                        .title(title.to_string())
+                        .renamed(true)
+                        .build(),
+                ))
+                .build(),
+        )
+    }
+
+    /// A new name for a chat is typed into the bar along the bottom, which says what it is for in
+    /// the darker yellow of what is written before what is typed rather than typed in.
+    #[test]
+    fn test_a_new_name_is_typed_into_the_bar_along_the_bottom() {
+        let mut history = history();
+
+        press(&mut history, Key::Char('r'));
+
+        let fabric: Fabric = history.render(Size::new(10, 20));
+        assert!(fabric.text(9, 0..20).starts_with("Rename:"));
+        assert_eq!(
+            fabric.spot(9, 0).style().background(),
+            Some(AnsiColor::from(Color::LabelHighlight))
+        );
+    }
+
+    /// What is typed in is what the chat is asked to be renamed to.
+    #[test]
+    fn test_entering_a_new_name_renames_the_chat() {
+        let mut history = history();
+
+        press(&mut history, Key::Char('r'));
+        press(&mut history, Key::Char('h'));
+        press(&mut history, Key::Char('i'));
+        let request: Request = match press(&mut history, Key::CarriageReturn) {
+            Some(Effect::Request(request)) => request,
+            _ => panic!("Expected the chat to be renamed."),
+        };
+
+        match request.params() {
+            RequestParams::RenameChat(params) => {
+                assert_eq!(params.chat_id(), 7);
+                assert_eq!(params.title(), "hi");
+            }
+            _ => panic!("The request has to be one to rename a chat."),
+        }
+    }
+
+    /// Escape calls the renaming off, leaving the chat called what it was called.
+    #[test]
+    fn test_escape_calls_the_renaming_off() {
+        let size: Size = Size::new(10, 20);
+        let mut history = history();
+        let before: Fabric = history.render(size);
+
+        press(&mut history, Key::Char('r'));
+        press(&mut history, Key::Char('h'));
+        assert_ne!(
+            history.render(size),
+            before,
+            "The new name was never being typed in the first place."
+        );
+
+        press(&mut history, Key::Escape);
+
+        assert_eq!(history.render(size), before);
+    }
+
+    /// A chat is not renamed to nothing at all, which would leave it with nothing to find it by.
+    #[test]
+    fn test_an_empty_name_is_not_taken() {
+        let mut history = history();
+
+        press(&mut history, Key::Char('r'));
+
+        assert!(matches!(
+            press(&mut history, Key::CarriageReturn),
+            Some(Effect::Bell)
+        ));
+        // The name goes on being typed rather than the renaming being called off.
+        let fabric: Fabric = history.render(Size::new(10, 20));
+        assert!(fabric.text(9, 0..20).starts_with("Rename:"));
+    }
+
+    /// The chats are not asked for again when one is renamed, so the list itself is told what it
+    /// is called now.
+    #[test]
+    fn test_the_list_says_what_a_renamed_chat_is_called_now() {
+        let mut history = history();
+
+        press(&mut history, Key::Char('r'));
+        press(&mut history, Key::Char('t'));
+        let uuid: Uuid = match press(&mut history, Key::CarriageReturn) {
+            Some(Effect::Request(request)) => *request.uuid(),
+            _ => panic!("Expected the chat to be renamed."),
+        };
+
+        // A rename which another pane asked for is no business of this list.
+        history.handle(renamed_response(Uuid::new_v4(), "elsewhere"));
+        let fabric: Fabric = history.render(Size::new(10, 20));
+        assert!(fabric.text(0, 0..20).starts_with("one"));
+
+        history.handle(renamed_response(uuid, "t"));
+        let fabric: Fabric = history.render(Size::new(10, 20));
+        assert!(fabric.text(0, 0..20).starts_with("t"));
     }
 }

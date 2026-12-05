@@ -50,6 +50,10 @@ impl ListAgents {
 }
 
 impl Tool for ListAgents {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

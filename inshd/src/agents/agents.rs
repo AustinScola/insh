@@ -16,7 +16,7 @@ use crate::multiplexer::MultiplexerHandle;
 use crate::stop::Stop;
 use crate::tools::{ToolContext, Toolbox};
 
-use ai_client::{AiClient, Message};
+use ai_client::{AiClient, Api, Effort, Message};
 use embedder::Embedder;
 use insh_db::chats::{self, Origin};
 use insh_db::DbConnPool;
@@ -94,6 +94,9 @@ pub struct Agents {
     /// The agents which are running, by their chats.
     #[builder(setter(skip), default)]
     running: HashMap<i64, Running>,
+    /// How hard the inference engine is to think in the next chat started in each pane.
+    #[builder(setter(skip), default)]
+    pending_efforts: HashMap<Uuid, Effort>,
 }
 
 impl Agents {
@@ -167,6 +170,12 @@ impl Agents {
                 let told: Result<(), String> = self.tell(from, to, text);
                 let _ = reply_tx.send(told);
             }
+            AgentsCall::SetPendingEffort { pane, effort } => {
+                self.pending_efforts.insert(pane, effort);
+            }
+            AgentsCall::PendingEffort { pane, reply_tx } => {
+                let _ = reply_tx.send(self.pending_efforts.get(&pane).copied());
+            }
             AgentsCall::Stopped { agent } => {
                 // NOTE: An agent which was stopped was already let go of, and another may have been
                 // started for the same chat since, which is not the one which stopped.
@@ -202,6 +211,15 @@ impl Agents {
             )
             .map_err(|error| format!("Failed to start the chat: {}", error))?,
         };
+        // NOTE: An effort set for the next chat in a pane is only for that one, so it is let go of
+        // when the pane carries on a chat which was already going instead.
+        let pending: Option<Effort> = pane.and_then(|pane| self.pending_efforts.remove(&pane));
+        if let (true, Some(effort)) = (new, pending) {
+            if let Err(error) = chats::set_effort(&self.db_conn_pool, chat_id, Some(effort.name()))
+            {
+                log::error!("Failed to set the effort of the chat: {}", error);
+            }
+        }
 
         // NOTE: A chat can be carried on in another pane than it was started in, and the agent
         // which is already running for it is told so, since "this pane" means the one it is in.
@@ -339,6 +357,7 @@ impl Agents {
             .messages(starting.messages)
             .client(client)
             .instructions(instructions)
+            .effort(self.config.ai().effort())
             .toolbox(Arc::new(toolbox))
             .context(context)
             .inbox_rx(inbox_rx)
@@ -482,9 +501,22 @@ impl Agents {
         let instructions: String = self.config.ai().instructions()?;
         let date: String = format!("Today's date is {}.", Local::now().format("%A, %B %-d, %Y"));
 
-        let mut about: String = format!("You are agent {}, working in {}.", chat_id, dir.display());
+        let mut about: String = format!(
+            "You are agent {}, working in {}. Stay in it unless you are told otherwise.",
+            chat_id,
+            dir.display()
+        );
         if let Some(pane) = pane {
             about.push_str(&format!(" The pane this conversation is in is {}.", pane));
+        }
+        // NOTE: Only Anthropic searches for the tools which were deferred. Any other engine, or one
+        // configured not to defer them, is told about every tool from the start.
+        if self.config.ai().api_type() == Api::Anthropic && self.config.ai().tools().defer() {
+            about.push_str(
+                " More tools are found by searching for them: ones for the panes, windows and \
+                 sessions of the multiplexer, for other agents, for the web, for other chats, and \
+                 for following edits to files.",
+            );
         }
         if let Some(parent) = parent {
             about.push_str(&format!(

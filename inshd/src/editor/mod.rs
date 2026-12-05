@@ -9,4 +9,6 @@ mod history;
 mod text;
 
 pub use editor::Editor;
-pub use editor_call::{CursorChoice, EditorCall, EditorHandle, FileEdit, Glance, Opened, TextEdit};
+pub use editor_call::{
+    CursorChoice, EditorCall, EditorHandle, FileEdit, Glance, Hunk, Opened, Replaced, TextEdit,
+};

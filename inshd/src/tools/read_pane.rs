@@ -42,6 +42,10 @@ struct Input {
 impl ToolInput for Input {}
 
 impl Tool for ReadPane {
+    fn deferred(&self) -> bool {
+        true
+    }
+
     fn reads_only(&self) -> bool {
         true
     }

@@ -19,6 +19,7 @@ use super::read_chat::ReadChat;
 use super::read_file::ReadFile;
 use super::read_pane::ReadPane;
 use super::rename_chat::RenameChat;
+use super::replace_text::ReplaceText;
 use super::run_bash::RunBash;
 use super::search_chats::SearchChats;
 use super::search_files::SearchFiles;
@@ -52,6 +53,8 @@ pub struct Called {
 pub struct Toolbox {
     /// The tools.
     tools: Vec<Box<dyn Tool>>,
+    /// Whether the tools which can be are deferred until the engine searches for them.
+    defer: bool,
 }
 
 impl Toolbox {
@@ -67,6 +70,7 @@ impl Toolbox {
         let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(ReadFile::builder().editor(editor.clone()).build()),
             Box::new(EditFile::builder().editor(editor.clone()).build()),
+            Box::new(ReplaceText::builder().editor(editor.clone()).build()),
             Box::new(ListBuffers::builder().editor(editor.clone()).build()),
             Box::new(SubscribeFileEdits::builder().editor(editor.clone()).build()),
             Box::new(CancelSubscription::builder().editor(editor).build()),
@@ -125,12 +129,22 @@ impl Toolbox {
             tools.push(Box::new(FetchWeb::builder().client(client).build()));
         }
 
-        return Self { tools };
+        return Self {
+            tools,
+            defer: config.ai().tools().defer(),
+        };
     }
 
     /// Return what the inference engine is told about the tools.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(|tool| tool.definition()).collect()
+        self.tools
+            .iter()
+            .map(|tool| {
+                let mut definition: ToolDefinition = tool.definition();
+                definition.deferred = self.defer && tool.deferred();
+                definition
+            })
+            .collect()
     }
 
     /// Return the tool which a call asks for, if there is one by that name.
@@ -325,6 +339,7 @@ mod tests {
     fn toolbox() -> Toolbox {
         Toolbox {
             tools: vec![Box::new(Echo)],
+            defer: true,
         }
     }
 
@@ -344,6 +359,7 @@ mod tests {
                     reads_only: true,
                 }),
             ],
+            defer: true,
         };
         let calls: Vec<ToolCall> = vec![
             call("1", "write", json!({"text": "split", "wait": 50})),
