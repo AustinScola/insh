@@ -93,6 +93,8 @@ mod screen {
         forgotten: usize,
         /// How many times the bell has rung since it was last asked about.
         bells: usize,
+        /// What the program has asked to be told and has not been yet.
+        replies: Vec<u8>,
         /// How many rows back through what has scrolled off the top is being looked.
         looking_back: usize,
         /// Whether what is being looked at is held where it is while the program goes on writing,
@@ -131,6 +133,7 @@ mod screen {
                 scrollback_length: props.scrollback,
                 forgotten: 0,
                 bells: 0,
+                replies: Vec::new(),
                 looking_back: 0,
                 held: false,
                 pushed_off: 0,
@@ -421,6 +424,12 @@ mod screen {
             let bells: usize = self.bells;
             self.bells = 0;
             return bells;
+        }
+
+        /// Return what the program has asked to be told, which is written back to it, and forget
+        /// that it asked.
+        pub fn take_replies(&mut self) -> Vec<u8> {
+            return mem::take(&mut self.replies);
         }
 
         /// Change the size of the screen.
@@ -909,9 +918,7 @@ mod screen {
                 }
                 ControlFunction::RestoreCursor | ControlFunction::RestoreCursorPosition => {
                     if let Some(saved) = self.saved {
-                        self.cursor = saved;
-                        self.cursor.at.row = self.cursor.at.row.min(self.size.rows - 1);
-                        self.cursor.at.column = self.cursor.at.column.min(self.size.columns - 1);
+                        self.restore(saved);
                     }
                 }
 
@@ -984,8 +991,30 @@ mod screen {
                     }
                 }
                 ControlFunction::Reset => self.reset(),
+
+                // NOTE: `0` is the answer that the terminal is working.
+                ControlFunction::RequestDeviceStatus(5) => {
+                    self.reply(ControlFunction::RequestDeviceStatus(0))
+                }
+                ControlFunction::RequestCursorPosition => {
+                    let top: usize = match self.modes.contains(Modes::ORIGIN) {
+                        true => self.region.start,
+                        false => 0,
+                    };
+                    self.reply(ControlFunction::CursorPositionReport {
+                        row: (self.cursor.at.row.saturating_sub(top) + 1)
+                            .try_into()
+                            .unwrap_or(u16::MAX),
+                        column: (self.cursor.at.column + 1).try_into().unwrap_or(u16::MAX),
+                    });
+                }
                 _ => {}
             }
+        }
+
+        /// Tell the program what it asked.
+        fn reply(&mut self, function: ControlFunction) {
+            self.replies.extend(Vec::<u8>::from(&function));
         }
 
         /// Return the first row the cursor moves within, which is the top of the rows the text
@@ -1113,7 +1142,7 @@ mod screen {
                     true => self.saved = Some(self.cursor),
                     false => {
                         if let Some(saved) = self.saved {
-                            self.cursor = saved;
+                            self.restore(saved);
                         }
                     }
                 },
@@ -1129,6 +1158,15 @@ mod screen {
                     }
                 }
             }
+        }
+
+        /// Put the cursor back the way it was saved, inside the screen.
+        ///
+        /// NOTE: The screen may have been made smaller since the cursor was saved.
+        fn restore(&mut self, saved: Cursor) {
+            self.cursor = saved;
+            self.cursor.at.row = self.cursor.at.row.min(self.size.rows - 1);
+            self.cursor.at.column = self.cursor.at.column.min(self.size.columns - 1);
         }
 
         /// Write on the other screen, or go back to the first one.
@@ -1151,7 +1189,7 @@ mod screen {
                     }
                     if saves {
                         if let Some(saved) = self.saved.take() {
-                            self.cursor = saved;
+                            self.restore(saved);
                         }
                     }
                 }
@@ -1359,6 +1397,33 @@ mod screen {
 
             write(&mut screen, b"\x1b[?1049l");
             assert_eq!(rows(&screen)[0], "abc   ");
+        }
+
+        #[test_case(Size::new(2, COLUMNS); "fewer rows")]
+        #[test_case(Size::new(2, 3); "fewer rows and columns")]
+        fn test_the_cursor_comes_back_inside_a_screen_made_smaller_on_the_other_one(size: Size) {
+            let mut screen = screen();
+            write(&mut screen, b"\x1b[4;6H\x1b[?1049h");
+
+            screen.resize(size);
+            write(&mut screen, b"\x1b[?1049lx");
+
+            let cursor: Location = screen.cursor();
+            assert!(cursor.row < size.rows && cursor.column < size.columns);
+        }
+
+        #[test_case(b"\x1b[5n", b"\x1b[0n"; "whether it is working")]
+        #[test_case(b"\x1b[6n", b"\x1b[1;1R"; "where the cursor is at the start")]
+        #[test_case(b"\x1b[3;5H\x1b[6n", b"\x1b[3;5R"; "where the cursor is")]
+        #[test_case(b"\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[6n", b"\x1b[2;3R"; "where the cursor is counted from the scrolling region")]
+        #[test_case(b"\x1b[5n\x1b[6n", b"\x1b[0n\x1b[1;1R"; "two things at once")]
+        #[test_case(b"\x1b[c", b""; "something it does not answer")]
+        fn test_the_program_is_told_what_it_asks(bytes: &[u8], replies: &[u8]) {
+            let mut screen = screen();
+            write(&mut screen, bytes);
+
+            assert_eq!(screen.take_replies(), replies);
+            assert_eq!(screen.take_replies(), b"");
         }
 
         #[test]

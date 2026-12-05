@@ -351,7 +351,8 @@ impl Pane {
             .search(&Seeking::from(phrase), from, down);
     }
 
-    /// Take the bytes the program wrote as having been written on the screen.
+    /// Take the bytes the program wrote as having been written on the screen, and answer whatever
+    /// it asked the terminal.
     pub fn wrote(&mut self, bytes: &[u8]) {
         let program: &mut Program = match &mut self.program {
             Some(program) => program,
@@ -360,6 +361,11 @@ impl Pane {
 
         let actions = program.parser.feed(bytes);
         program.screen.feed(actions);
+
+        let replies: Vec<u8> = program.screen.take_replies();
+        if !replies.is_empty() {
+            self.write(&replies);
+        }
     }
 
     /// Send what was typed to the program.
