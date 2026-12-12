@@ -49,7 +49,6 @@ diesel::table! {
     chat_rounds (id) {
         id -> Int8,
         turn_id -> Int8,
-        content -> Text,
         tokens -> Nullable<Int8>,
         thinking_tokens -> Nullable<Int8>,
         duration_ms -> Int8,
@@ -61,12 +60,22 @@ diesel::table! {
 }
 
 diesel::table! {
+    chat_texts (id) {
+        id -> Int8,
+        round_id -> Int8,
+        position -> Int4,
+        text -> Text,
+    }
+}
+
+diesel::table! {
     chat_thoughts (id) {
         id -> Int8,
         round_id -> Int8,
         thinking -> Nullable<Text>,
         signature -> Nullable<Text>,
         redacted -> Nullable<Text>,
+        position -> Int4,
     }
 }
 
@@ -81,6 +90,7 @@ diesel::table! {
         result -> Nullable<Text>,
         is_error -> Nullable<Bool>,
         duration_ms -> Nullable<Int8>,
+        position -> Int4,
     }
 }
 
@@ -92,12 +102,14 @@ diesel::table! {
         name -> Text,
         input -> Jsonb,
         result -> Jsonb,
+        position -> Int4,
     }
 }
 
 diesel::joinable!(chat_messages -> chats (chat_id));
 diesel::joinable!(chat_turns -> chats (chat_id));
 diesel::joinable!(chat_rounds -> chat_turns (turn_id));
+diesel::joinable!(chat_texts -> chat_rounds (round_id));
 diesel::joinable!(chat_thoughts -> chat_rounds (round_id));
 diesel::joinable!(chat_tool_calls -> chat_rounds (round_id));
 diesel::joinable!(chat_server_tool_uses -> chat_rounds (round_id));
@@ -105,6 +117,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     chat_messages,
     chat_rounds,
     chat_server_tool_uses,
+    chat_texts,
     chat_thoughts,
     chat_tool_calls,
     chat_turns,

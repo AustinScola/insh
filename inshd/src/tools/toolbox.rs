@@ -15,6 +15,7 @@ use super::list_panes::ListPanes;
 use super::message_agent::MessageAgent;
 use super::multiplexer_command::{Command, MultiplexerCommand};
 use super::open_file::OpenFile;
+use super::query_database::QueryDatabase;
 use super::read_chat::ReadChat;
 use super::read_file::ReadFile;
 use super::read_pane::ReadPane;
@@ -94,7 +95,12 @@ impl Toolbox {
                     .max_distance(config.ai().search().threshold())
                     .build(),
             ),
-            Box::new(ReadChat::builder().db_conn_pool(db_conn_pool).build()),
+            Box::new(
+                ReadChat::builder()
+                    .db_conn_pool(db_conn_pool.clone())
+                    .build(),
+            ),
+            Box::new(QueryDatabase::builder().db_conn_pool(db_conn_pool).build()),
             Box::new(
                 ListPanes::builder()
                     .multiplexer(multiplexer.clone())

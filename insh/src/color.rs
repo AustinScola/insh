@@ -46,9 +46,8 @@ pub enum Color {
     /// The line drawn along the edge of the pane what is typed goes to while the mouse is over
     /// it.
     FocusedBorderHover,
-    /// The background of what you said in a chat, which is the gray a selection is left when it
-    /// is not focused.
-    SaidBackground,
+    /// What you said in a chat.
+    SaidText,
     /// What code is written on.
     CodeBackground,
     /// A word which is part of a language, in code. Vim calls this `Statement`.
@@ -103,6 +102,8 @@ pub struct Theme {
     inshie_cursor: AnsiColor,
     /// What Inshie's cursor in a file has selected.
     inshie_selection: AnsiColor,
+    /// What you said in a chat.
+    said_text: AnsiColor,
     /// What code is written on.
     code_background: AnsiColor,
     /// The line drawn between two panes.
@@ -139,6 +140,8 @@ impl Theme {
         // magenta, so that they never look like anyone else's.
         inshie_cursor: AnsiColor::BrightMagenta,
         inshie_selection: AnsiColor::Magenta,
+        // NOTE: What you said is the terminal's own blue.
+        said_text: AnsiColor::Blue,
         code_background: Self::rgb(0, 0, 0),
         // NOTE: The lines between panes are gray, and white while the mouse is over them, so that
         // they stand back from what is in the panes until they are what is being pointed at.
@@ -201,7 +204,7 @@ impl Theme {
             Color::FocusedBorder => self.session_footer_background,
             Color::BorderHover => self.border_hover,
             Color::FocusedBorderHover => self.session_footer_hover,
-            Color::SaidBackground => Self::darker(self.inverted_background),
+            Color::SaidText => self.said_text,
             Color::CodeBackground => self.code_background,
             Color::Keyword => self.keyword,
             Color::Constant => self.constant,

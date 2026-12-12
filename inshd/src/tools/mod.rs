@@ -11,6 +11,7 @@ mod message_agent;
 mod multiplexer_command;
 mod open_file;
 mod pane_input;
+mod query_database;
 mod read_chat;
 mod read_file;
 mod read_pane;

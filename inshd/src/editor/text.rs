@@ -219,6 +219,53 @@ impl Text {
         return at;
     }
 
+    /// Return where the brace matching the first one at or after the position on its line is, the
+    /// way vim's `%` does, or nothing when there is no brace or it has no match.
+    pub fn matching_brace(&self, at: Position) -> Option<Position> {
+        const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+
+        let line: &str = self.lines.get(at.line)?;
+        let (column, brace): (usize, char) =
+            line.chars()
+                .enumerate()
+                .skip(at.column)
+                .find(|(_, character)| {
+                    PAIRS
+                        .iter()
+                        .any(|(open, close)| open == character || close == character)
+                })?;
+        let (open, close, forward): (char, char, bool) =
+            PAIRS.iter().find_map(|&(open, close)| {
+                if brace == open {
+                    return Some((open, close, true));
+                }
+                if brace == close {
+                    return Some((open, close, false));
+                }
+                return None;
+            })?;
+
+        let mut at: Position = Position::new(at.line, column);
+        let mut depth: usize = 0;
+        loop {
+            let character: Option<char> = self.lines[at.line].chars().nth(at.column);
+            if character == Some(open) || character == Some(close) {
+                if character == Some(brace) {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+            }
+            at = match forward {
+                true => self.forward(at)?,
+                false => self.backward(at)?,
+            };
+        }
+    }
+
     /// Return the next hit of the phrase after the position, or the one before it going back,
     /// wrapping around the end of the text, the way vim's `n` and `N` do.
     pub fn find(&self, phrase: &str, at: Position, forward: bool) -> Option<Hit> {

@@ -7,7 +7,7 @@ use crate::chat_command::{ChatCommand, Doing};
 use crate::chat_usage::ChatTally;
 use crate::config::Config;
 
-use ai_client::{AiClient, ChatOptions, Message, Role};
+use ai_client::{AiClient, Block, ChatOptions, Message, Role};
 use insh_api::{
     ChatRequestParams, ChatResponseParams, ChatUsage, ResponseParams, ResponseParamsAndLast,
 };
@@ -177,7 +177,7 @@ impl Chat {
                 };
                 Message::builder()
                     .role(role)
-                    .content(message.content)
+                    .blocks(vec![Block::Text(message.content)])
                     .build()
             })
             .collect());
@@ -208,7 +208,7 @@ impl Chat {
         messages.push(
             Message::builder()
                 .role(Role::User)
-                .content(NAME_REQUEST)
+                .blocks(vec![Block::Text(NAME_REQUEST.to_string())])
                 .build(),
         );
 

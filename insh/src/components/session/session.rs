@@ -234,6 +234,16 @@ mod session {
                 // whether they finish one.
                 Parsed::Pending => return None,
                 Parsed::Command(action) => action,
+                // NOTE: Keys which begin with the prefix but finish no command are dropped, the
+                // way tmux has it. Sending them on would give the program the prefix as if it had
+                // been typed for it, and a browser takes control and b for running bash.
+                Parsed::Unknown(keys)
+                    if keys.first().is_some_and(|key| {
+                        key.key == State::PREFIX && key.mods == KeyMods::CONTROL
+                    }) =>
+                {
+                    return None;
+                }
                 Parsed::Unknown(keys) => Action::Send(keys),
             };
 
@@ -726,8 +736,12 @@ mod session {
         config: Config,
         /// Where everything is, which is nothing at all until the daemon has said.
         layout: Option<insh_api::Layout>,
-        /// The panes of the window being looked at.
+        /// The panes of the window being looked at, along with those of the other windows of the
+        /// session which have been looked at, so that they are as they were left when they are
+        /// looked at again.
         panes: HashMap<Uuid, Pane>,
+        /// Which window each of the panes was in when it was last looked at.
+        windows: HashMap<Uuid, Uuid>,
         /// Turns the keys pressed after the prefix into the commands of the multiplexer.
         command_parser: CommandParser<Action>,
         /// Turns the keys pressed into the commands which are done again without the prefix.
@@ -773,6 +787,7 @@ mod session {
                 config: props.config.clone(),
                 layout: None,
                 panes: HashMap::new(),
+                windows: HashMap::new(),
                 command_parser: Self::command_parser(),
                 repeat_parser: Self::repeat_parser(),
                 repeating: false,
@@ -2262,19 +2277,31 @@ mod session {
                 }
             }
 
-            // The panes of a window which is no longer being looked at are not drawn any more, and
-            // the daemon is told that what they were showing is gone. The rest of the panes of a
-            // window which one pane has been made to fill are only hidden though, so they are kept
-            // as they are for when the window goes back to showing them.
-            let hidden: bool = layout.zoomed()
-                && self.layout.as_ref().is_some_and(|was| {
-                    was.session() == layout.session() && was.window() == layout.window()
-                });
+            // The panes of another window of the session are only not being looked at, so they
+            // are kept as they are for when that window is looked at again, the way the rest of
+            // the panes of a window which one pane has been made to fill are. A pane which is gone
+            // is not drawn any more, and the daemon is told that what it was showing is gone with
+            // it. That is one of the window being looked at which is not in it any more, unless
+            // one pane fills it, or one of a window which is gone, which every window of another
+            // session is.
+            for laid in layout.panes() {
+                self.windows.insert(*laid.pane(), *layout.window());
+            }
+            let windows: &mut HashMap<Uuid, Uuid> = &mut self.windows;
             let mut closed: Vec<Request> = Vec::new();
             self.panes.retain(|pane, shown| {
-                let kept: bool = hidden || layout.panes().iter().any(|laid| laid.pane() == pane);
+                let kept: bool = layout.panes().iter().any(|laid| laid.pane() == pane)
+                    || match windows.get(pane) {
+                        Some(window) if window == layout.window() => layout.zoomed(),
+                        Some(window) => layout
+                            .windows()
+                            .iter()
+                            .any(|other| other.window() == window),
+                        None => false,
+                    };
                 if !kept {
                     closed.extend(shown.close());
+                    windows.remove(pane);
                 }
                 kept
             });
@@ -2437,6 +2464,21 @@ mod session {
                 .and_then(|pane| layout.panes().iter().find(|shown| *shown.pane() == pane))
             {
                 borders = borders.hovering_pane(pane);
+
+                // The line a chat keeps what is being typed apart with is whitened along with the
+                // edge of the pane.
+                if let Some(row) = self
+                    .panes
+                    .get(pane.pane())
+                    .and_then(|contents| contents.divider_row())
+                {
+                    let (at, pane_size) = (pane.at(), pane.size());
+                    fabric.set_color(
+                        Some(Color::BorderHover.into()),
+                        at.row + row,
+                        at.column..at.column + pane_size.columns,
+                    );
+                }
             }
             borders.draw(&mut fabric);
 
@@ -3662,6 +3704,110 @@ mod tests {
         assert!(!asked
             .iter()
             .any(|request| matches!(request.params(), RequestParams::GetFiles(_))));
+    }
+
+    /// Return the response which says the given window of the session is being looked at, out of
+    /// the two windows it has.
+    fn window_response(window: u128, panes: Vec<PaneLayout>, focused: u128) -> Event {
+        let windows: Vec<Window> = [200, 300]
+            .into_iter()
+            .map(|other| {
+                Window::builder()
+                    .window(Uuid::from_u128(other))
+                    .name(other.to_string())
+                    .build()
+            })
+            .collect();
+        let layout: Layout = Layout::builder()
+            .session(Uuid::from_u128(201))
+            .name("0")
+            .windows(windows)
+            .window(Uuid::from_u128(window))
+            .panes(panes)
+            .pane(pane(focused))
+            .build();
+
+        Event::Response(
+            Response::builder()
+                .uuid(REQUEST)
+                .params(ResponseParams::Layout(
+                    LayoutResponseParams::builder().layout(layout).build(),
+                ))
+                .build(),
+        )
+    }
+
+    /// Return whether the effect asks for the files of a directory, which is what a browser which
+    /// has only just been made does.
+    fn asks_for_files(effect: Option<Effect>) -> bool {
+        let asked: Vec<Request> = match effect {
+            Some(Effect::Request(request)) => vec![request],
+            Some(Effect::Requests(requests)) => requests,
+            _ => Vec::new(),
+        };
+        asked
+            .iter()
+            .any(|request| matches!(request.params(), RequestParams::GetFiles(_)))
+    }
+
+    #[test]
+    fn test_the_panes_of_another_window_are_kept_while_it_is_not_looked_at() {
+        let first = || vec![shown(1, (0, 0), (23, 80), PaneKind::Component)];
+        let second = || vec![shown(2, (0, 0), (23, 80), PaneKind::Component)];
+        let mut session: Session = Session::new(
+            Props::builder()
+                .request(REQUEST)
+                .size(Size::new(24, 80))
+                .dir(PathBuf::from("/tmp"))
+                .config(Config::default())
+                .build(),
+        );
+        assert!(asks_for_files(session.handle(window_response(
+            200,
+            first(),
+            1
+        ))));
+        assert!(asks_for_files(session.handle(window_response(
+            300,
+            second(),
+            2
+        ))));
+
+        assert!(!asks_for_files(session.handle(window_response(
+            200,
+            first(),
+            1
+        ))));
+        assert!(!asks_for_files(session.handle(window_response(
+            300,
+            second(),
+            2
+        ))));
+    }
+
+    #[test]
+    fn test_a_pane_is_let_go_of_once_it_is_gone_from_its_window() {
+        let first = || vec![shown(1, (0, 0), (23, 80), PaneKind::Component)];
+        let mut session: Session = Session::new(
+            Props::builder()
+                .request(REQUEST)
+                .size(Size::new(24, 80))
+                .dir(PathBuf::from("/tmp"))
+                .config(Config::default())
+                .build(),
+        );
+        session.handle(window_response(200, first(), 1));
+        session.handle(layout_response(
+            vec![shown(2, (0, 0), (23, 80), PaneKind::Component)],
+            2,
+            Vec::new(),
+        ));
+
+        assert!(asks_for_files(session.handle(window_response(
+            200,
+            first(),
+            1
+        ))));
     }
 
     #[test]

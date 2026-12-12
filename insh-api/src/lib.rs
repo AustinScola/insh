@@ -14,10 +14,10 @@ mod key_notation;
 mod multiplexer;
 
 pub use editor::{
-    CloseEditorRequestParams, CursorOwner, EditRequestParams, EditorClipboardResponseParams,
-    EditorClosedResponseParams, EditorCursor, EditorKey, EditorKeyRequestParams, EditorMode,
-    EditorView, EditorViewResponseParams, PasteEditorRequestParams, Position,
-    ResizeEditorRequestParams,
+    CloseEditorRequestParams, CursorOwner, EditPromptRequestParams, EditRequestParams,
+    EditorClipboardResponseParams, EditorClosedResponseParams, EditorCursor, EditorKey,
+    EditorKeyRequestParams, EditorMode, EditorSentResponseParams, EditorView,
+    EditorViewResponseParams, PasteEditorRequestParams, Position, ResizeEditorRequestParams,
 };
 
 pub use key_notation::KeyNotation;
@@ -184,6 +184,8 @@ pub enum RequestParams {
 
     /// Edit a file, which goes on being reported on until the cursor is done with.
     Edit(EditRequestParams),
+    /// Type a prompt, which goes on being reported on until the cursor is done with.
+    EditPrompt(EditPromptRequestParams),
     /// Press a key for a cursor in a file being edited.
     EditorKey(EditorKeyRequestParams),
     /// Paste text for a cursor in a file being edited.
@@ -922,6 +924,8 @@ pub enum ResponseParams {
     EditorView(EditorViewResponseParams),
     /// Text from a file being edited to put on the clipboard.
     EditorClipboard(EditorClipboardResponseParams),
+    /// A prompt was sent.
+    EditorSent(EditorSentResponseParams),
     /// A cursor in a file being edited is done with.
     EditorClosed(EditorClosedResponseParams),
 }

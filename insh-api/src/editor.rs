@@ -132,8 +132,9 @@ impl EditorCursor {
 /// What of a file a client is shown.
 #[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
 pub struct EditorView {
-    /// The file.
-    path: PathBuf,
+    /// The file, which is nothing for a prompt, whose text is only kept in memory.
+    #[builder(default)]
+    path: Option<PathBuf>,
     /// Which cursor is the client's own.
     cursor: Uuid,
     /// Which line the first one shown is.
@@ -154,6 +155,9 @@ pub struct EditorView {
     /// What has been typed of a search, while one is being typed.
     #[builder(default)]
     search: Option<String>,
+    /// Whether the search being typed goes up rather than down.
+    #[builder(default)]
+    search_back: bool,
     /// Something to tell whoever is looking.
     #[builder(default)]
     message: Option<String>,
@@ -163,9 +167,9 @@ pub struct EditorView {
 }
 
 impl EditorView {
-    /// Return the file.
-    pub fn path(&self) -> &Path {
-        return &self.path;
+    /// Return the file, which is nothing for a prompt.
+    pub fn path(&self) -> Option<&Path> {
+        return self.path.as_deref();
     }
 
     /// Return which cursor is the client's own.
@@ -216,6 +220,11 @@ impl EditorView {
         return self.search.as_deref();
     }
 
+    /// Return whether the search being typed goes up rather than down.
+    pub fn search_back(&self) -> bool {
+        return self.search_back;
+    }
+
     /// Return something to tell whoever is looking.
     pub fn message(&self) -> Option<&str> {
         return self.message.as_deref();
@@ -254,6 +263,25 @@ impl EditRequestParams {
     /// Return where the cursor starts.
     pub fn at(&self) -> Option<Position> {
         return self.at;
+    }
+}
+
+/// Request parameters for typing a prompt, which goes on being reported on until the cursor is
+/// done with.
+///
+/// The text of a prompt is only kept in memory, and nobody but the client typing it has a cursor
+/// in it. Pressing enter in normal mode sends it, which empties it again.
+#[derive(Debug, TypedBuilder, Serialize, Deserialize)]
+pub struct EditPromptRequestParams {
+    /// What is typed to start with.
+    #[builder(default)]
+    text: String,
+}
+
+impl EditPromptRequestParams {
+    /// Return what is typed to start with.
+    pub fn text(&self) -> &str {
+        return &self.text;
     }
 }
 
@@ -363,6 +391,20 @@ pub struct EditorClipboardResponseParams {
 
 impl EditorClipboardResponseParams {
     /// Return the text.
+    pub fn text(&self) -> &str {
+        return &self.text;
+    }
+}
+
+/// Response parameters for a prompt being sent.
+#[derive(Debug, Clone, TypedBuilder, Serialize, Deserialize)]
+pub struct EditorSentResponseParams {
+    /// What was typed.
+    text: String,
+}
+
+impl EditorSentResponseParams {
+    /// Return what was typed.
     pub fn text(&self) -> &str {
         return &self.text;
     }

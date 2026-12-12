@@ -1,23 +1,29 @@
 //! A language which code can be highlighted in.
 
+use std::path::Path;
+
 use tree_sitter::Language as TreeSitterLanguage;
 
 /// A language which code can be highlighted in.
 ///
-/// Adding one is a variant here, the three lines which name it in [`Language::of_name`] and
-/// [`Language::of_extension`], and its grammar in [`Language::grammar`].
+/// Adding one is a variant here, the lines which name it in [`Language::of_name`],
+/// [`Language::of_extension`] and [`Language::name`], and its grammar in [`Language::grammar`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum Language {
     /// Bash, and close enough for other shells.
     Bash,
     /// C.
     C,
+    /// Dockerfiles, and Containerfiles, which are the same.
+    Dockerfile,
     /// Go.
     Go,
     /// JavaScript.
     JavaScript,
     /// JSON.
     Json,
+    /// Markdown.
+    Markdown,
     /// Python.
     Python,
     /// Rust.
@@ -38,9 +44,11 @@ impl Language {
         return match name.trim().to_lowercase().as_str() {
             "bash" | "sh" | "shell" | "zsh" | "console" => Some(Self::Bash),
             "c" | "h" => Some(Self::C),
+            "dockerfile" | "docker" | "containerfile" => Some(Self::Dockerfile),
             "go" | "golang" => Some(Self::Go),
             "javascript" | "js" | "jsx" | "node" => Some(Self::JavaScript),
             "json" | "jsonc" => Some(Self::Json),
+            "markdown" | "md" => Some(Self::Markdown),
             "python" | "py" => Some(Self::Python),
             "rust" | "rs" => Some(Self::Rust),
             "sql" | "postgres" | "postgresql" | "psql" => Some(Self::Sql),
@@ -58,9 +66,11 @@ impl Language {
         return match extension.trim_start_matches('.').to_lowercase().as_str() {
             "bash" | "sh" | "zsh" => Some(Self::Bash),
             "c" | "h" => Some(Self::C),
+            "dockerfile" | "containerfile" => Some(Self::Dockerfile),
             "go" => Some(Self::Go),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "json" => Some(Self::Json),
+            "md" | "markdown" => Some(Self::Markdown),
             "py" | "pyi" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             "sql" => Some(Self::Sql),
@@ -70,14 +80,29 @@ impl Language {
         };
     }
 
+    /// Return the language which the file at the path is written in.
+    ///
+    /// This is the same as [`Language::of_extension`], except for files known by their names
+    /// rather than their extensions, such as `Dockerfile` and `Dockerfile.dev`.
+    pub fn of_path(path: &Path) -> Option<Self> {
+        let name: String = path.file_name()?.to_str()?.to_lowercase();
+        let stem: &str = name.split('.').next().unwrap_or_default();
+        if stem == "dockerfile" || stem == "containerfile" {
+            return Some(Self::Dockerfile);
+        }
+        return Self::of_extension(path.extension()?.to_str()?);
+    }
+
     /// Return what the language is called.
     pub fn name(&self) -> &'static str {
         return match self {
             Self::Bash => "bash",
             Self::C => "c",
+            Self::Dockerfile => "dockerfile",
             Self::Go => "go",
             Self::JavaScript => "javascript",
             Self::Json => "json",
+            Self::Markdown => "markdown",
             Self::Python => "python",
             Self::Rust => "rust",
             Self::Sql => "sql",
@@ -98,6 +123,10 @@ impl Language {
                 tree_sitter_c::LANGUAGE.into(),
                 tree_sitter_c::HIGHLIGHT_QUERY,
             ),
+            Self::Dockerfile => (
+                tree_sitter_containerfile::LANGUAGE.into(),
+                tree_sitter_containerfile::HIGHLIGHTS_QUERY,
+            ),
             Self::Go => (
                 tree_sitter_go::LANGUAGE.into(),
                 tree_sitter_go::HIGHLIGHTS_QUERY,
@@ -109,6 +138,12 @@ impl Language {
             Self::Json => (
                 tree_sitter_json::LANGUAGE.into(),
                 tree_sitter_json::HIGHLIGHTS_QUERY,
+            ),
+            // NOTE: The grammar's own query captures names which mean nothing here, so this has
+            // its own.
+            Self::Markdown => (
+                tree_sitter_md::LANGUAGE.into(),
+                include_str!("../queries/markdown.scm"),
             ),
             Self::Python => (
                 tree_sitter_python::LANGUAGE.into(),

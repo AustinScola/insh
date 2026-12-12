@@ -191,6 +191,7 @@ impl Component<Props, Event<Response>, SystemEffect<Request>> for Insh {
 
             return match chat.handle(event.into()) {
                 Some(ChatEffect::Request(request)) => Some(SystemEffect::Request(request)),
+                Some(ChatEffect::Requests(requests)) => Some(SystemEffect::Requests(requests)),
                 Some(ChatEffect::Bell) => self.state.bell(),
                 // Where the chat goes next is for whoever is looking at it to say, and they are
                 // not looking at it.
@@ -356,6 +357,9 @@ impl Component<Props, Event<Response>, SystemEffect<Request>> for Insh {
                 match chat.handle(event.into()) {
                     Some(ChatEffect::Request(request)) => {
                         return Some(SystemEffect::Request(request));
+                    }
+                    Some(ChatEffect::Requests(requests)) => {
+                        return Some(SystemEffect::Requests(requests));
                     }
                     Some(ChatEffect::Bell) => {
                         action = Some(Action::Bell);
@@ -591,6 +595,7 @@ impl From<Props> for State {
                     .dir(dir)
                     .size(size)
                     .prompt(prompt.clone())
+                    .send(prompt.is_some())
                     .build();
                 let chat = Some(Chat::new(chat_props));
                 Self {
@@ -706,8 +711,14 @@ impl State {
         self.mode = Mode::Chat;
         let size: Size = Term::size().unwrap();
         let chat_props = ChatProps::builder().dir(dir).size(size).build();
-        self.chat = Some(Chat::new(chat_props));
-        Some(SystemEffect::Request(Chat::initial_request()))
+        // NOTE: The chat which was left goes on being told about its reply until another is
+        // started, which is when the prompt what to say was typed in is done with.
+        let mut requests: Vec<Request> = Vec::new();
+        if let Some(was) = self.chat.replace(Chat::new(chat_props)) {
+            requests.extend(was.close());
+        }
+        requests.push(Chat::initial_request());
+        Some(SystemEffect::Requests(requests))
     }
 
     /// Edit a file, starting at the position.
@@ -825,8 +836,8 @@ impl State {
     fn new_chat(&mut self) -> Option<SystemEffect<Request>> {
         self.mode = Mode::Chat;
         self.resize_chat();
-        self.chat.as_mut()?.start_new();
-        None
+        let requests: Vec<Request> = self.chat.as_mut()?.start_new();
+        Some(SystemEffect::Requests(requests))
     }
 
     /// If the bell sound is configured to be made, then return the effect for making the bell
@@ -975,8 +986,9 @@ mod tests {
     use crate::config::Config;
 
     use insh_api::{
-        AiStatusResponseParams, ChatResponseParams, GetFilesResponseParams, Layout,
-        LayoutResponseParams, PaneKind, PaneLayout, Request, Response, ResponseParams, Window,
+        AiStatusResponseParams, ChatResponseParams, EditorSentResponseParams,
+        GetFilesResponseParams, Layout, LayoutResponseParams, PaneKind, PaneLayout, Request,
+        Response, ResponseParams, Window,
     };
     use rend::{Fabric, Location, Size};
     use term::{Key, KeyEvent, KeyMods, TermEvent};
@@ -1082,17 +1094,30 @@ mod tests {
             Some(SystemEffect::Requests(asked)) => asked,
             _ => panic!("Expected the chat to ask whether there is anything to chat with."),
         };
-        insh.handle(Event::Response(
+        let prompt: Request = match insh.handle(Event::Response(
             Response::builder()
                 .uuid(*asked[0].uuid())
                 .params(ResponseParams::AiStatus(
                     AiStatusResponseParams::builder().configured(true).build(),
                 ))
                 .build(),
-        ));
+        )) {
+            Some(SystemEffect::Requests(mut requests)) => requests.remove(0),
+            Some(SystemEffect::Request(request)) => request,
+            _ => panic!("Expected a prompt to be asked for."),
+        };
 
-        press(&mut insh, Key::Char('h'));
-        let request: Request = match press(&mut insh, Key::CarriageReturn) {
+        // NOTE: What to say is typed in the prompt, which the daemon says was sent.
+        let request: Request = match insh.handle(Event::Response(
+            Response::builder()
+                .uuid(*prompt.uuid())
+                .params(ResponseParams::EditorSent(
+                    EditorSentResponseParams::builder()
+                        .text(String::from("h"))
+                        .build(),
+                ))
+                .build(),
+        )) {
             Some(SystemEffect::Requests(mut requests)) => requests.remove(0),
             Some(SystemEffect::Request(request)) => request,
             _ => panic!("Expected a reply to be asked for."),

@@ -124,10 +124,7 @@ impl PhraseSearcher {
     /// Return the runs of each of the lines of the file which have hits, which are nothing for a
     /// file in a language which is not known.
     fn highlight(&mut self, path: &Path, lines: &[String], hits: &[usize]) -> Vec<Vec<Run>> {
-        let language: Option<Language> = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(Language::of_extension);
+        let language: Option<Language> = Language::of_path(path);
         let language: Language = match language {
             Some(language) => language,
             None => return vec![Vec::new(); hits.len()],

@@ -20,13 +20,23 @@ use crate::stop::Stop;
 use highlighter::Run;
 use insh_api::{
     CursorOwner, EditorClipboardResponseParams, EditorClosedResponseParams, EditorKey, EditorMode,
-    EditorView, EditorViewResponseParams, Position, RequestParams, Response, ResponseParams,
+    EditorSentResponseParams, EditorView, EditorViewResponseParams, Position, RequestParams,
+    Response, ResponseParams,
 };
 use rend::Size;
 
 use crossbeam::channel::{select, Receiver, Sender};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
+
+/// What the text a cursor is in is kept for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Source {
+    /// A file, by where it is.
+    File(PathBuf),
+    /// A prompt, whose text is only kept in memory, by the cursor typing it.
+    Prompt(Uuid),
+}
 
 /// Which client is moving a cursor, and what of the file it is shown.
 #[derive(Debug, Clone, TypedBuilder)]
@@ -35,8 +45,8 @@ struct Viewer {
     client: Uuid,
     /// The request whose responses tell it about the file.
     request: Uuid,
-    /// The file the cursor is in.
-    path: PathBuf,
+    /// What the text the cursor is in is kept for.
+    source: Source,
     /// How much text it is shown.
     size: Size,
     /// Which line the first one it is shown is.
@@ -82,9 +92,9 @@ pub struct Editor {
     /// A receiver of a stop sentinel.
     stop_rx: Receiver<Stop>,
 
-    /// The files being edited, by where each is.
+    /// The files and prompts being edited, by what each is kept for.
     #[builder(setter(skip), default)]
-    buffers: HashMap<PathBuf, Buffer>,
+    buffers: HashMap<Source, Buffer>,
     /// The client moving each cursor which has one, by which cursor it is.
     #[builder(setter(skip), default)]
     viewers: HashMap<Uuid, Viewer>,
@@ -146,6 +156,9 @@ impl Editor {
                 let at: Position = params.at().unwrap_or_default();
                 self.edit(client, uuid, params.path(), params.size(), at);
             }
+            RequestParams::EditPrompt(params) => {
+                self.edit_prompt(client, uuid, params.text());
+            }
             RequestParams::EditorKey(params) => {
                 let key: EditorKey = params.key();
                 self.act(client, params.cursor(), |buffer, cursor| {
@@ -194,8 +207,9 @@ impl Editor {
         };
 
         let cursor: Uuid = Uuid::new_v4();
+        let source: Source = Source::File(path);
         let mut line: usize = 0;
-        if let Some(buffer) = self.buffers.get_mut(&path) {
+        if let Some(buffer) = self.buffers.get_mut(&source) {
             buffer.add(cursor, at, CursorOwner::User);
             line = buffer.cursor(&cursor).map_or(0, |cursor| cursor.at.line);
         }
@@ -204,13 +218,33 @@ impl Editor {
         let viewer: Viewer = Viewer::builder()
             .client(client)
             .request(request)
-            .path(path.clone())
+            .source(source.clone())
             .size(size)
             .top(line.saturating_sub(size.rows / 2))
             .build();
         self.viewers.insert(cursor, viewer);
 
-        self.show_all(&path);
+        self.show_all(&source);
+    }
+
+    /// Put a new prompt with the text typed in it already for the client.
+    ///
+    /// NOTE: Every prompt is a buffer of its own with the one cursor in it, so it goes along with
+    /// that cursor.
+    fn edit_prompt(&mut self, client: Uuid, request: Uuid, text: &str) {
+        let cursor: Uuid = Uuid::new_v4();
+        let source: Source = Source::Prompt(cursor);
+        self.buffers
+            .insert(source.clone(), Buffer::prompt(cursor, text));
+        let viewer: Viewer = Viewer::builder()
+            .client(client)
+            .request(request)
+            .source(source.clone())
+            .size(Size::new(0, 0))
+            .build();
+        self.viewers.insert(cursor, viewer);
+
+        self.show_all(&source);
     }
 
     /// Return where the file is, the one way it can be reached.
@@ -238,11 +272,12 @@ impl Editor {
     /// Open the file to be edited if it is not open already, and return where it is.
     fn open(&mut self, path: &Path) -> Result<PathBuf, String> {
         let path: PathBuf = Self::locate(path)?;
+        let source: Source = Source::File(path.clone());
 
-        if !self.buffers.contains_key(&path) {
+        if !self.buffers.contains_key(&source) {
             log::info!("Opening {:?} to be edited...", path);
             let buffer: Buffer = Buffer::open(&path).map_err(|error| error.to_string())?;
-            self.buffers.insert(path.clone(), buffer);
+            self.buffers.insert(source, buffer);
         }
 
         return Ok(path);
@@ -278,26 +313,33 @@ impl Editor {
             EditorCall::Read { path, reply_tx } => {
                 let lines: Option<Vec<String>> = Self::locate(&path)
                     .ok()
-                    .and_then(|path| self.buffers.get(&path))
+                    .and_then(|path| self.buffers.get(&Source::File(path)))
                     .map(|buffer| buffer.text().lines().to_vec());
                 let _ = reply_tx.send(lines);
             }
+            // NOTE: Prompts are left out, since they are nobody's but the client typing each.
             EditorCall::List { reply_tx } => {
                 let mut opened: Vec<Opened> = self
                     .buffers
-                    .values()
-                    .map(|buffer| {
+                    .iter()
+                    .filter_map(|(source, buffer)| {
+                        let path: &PathBuf = match source {
+                            Source::File(path) => path,
+                            Source::Prompt(_) => return None,
+                        };
                         let inshies: usize = buffer
                             .cursors()
                             .iter()
                             .filter(|cursor| cursor.owner() == CursorOwner::Inshie)
                             .count();
-                        Opened::builder()
-                            .path(buffer.path().to_path_buf())
-                            .modified(buffer.modified())
-                            .users(buffer.cursors().len() - inshies)
-                            .inshies(inshies)
-                            .build()
+                        Some(
+                            Opened::builder()
+                                .path(path.clone())
+                                .modified(buffer.modified())
+                                .users(buffer.cursors().len() - inshies)
+                                .inshies(inshies)
+                                .build(),
+                        )
                     })
                     .collect();
                 opened.sort_by(|one, other| one.path.cmp(&other.path));
@@ -311,9 +353,10 @@ impl Editor {
                     .map(|(cursor, inshie)| (*cursor, inshie.path.clone()))
                     .collect();
                 for (cursor, path) in released {
+                    let source: Source = Source::File(path);
                     self.inshies.remove(&cursor);
-                    self.release_cursor(&cursor, &path);
-                    self.show_all(&path);
+                    self.release_cursor(&cursor, &source);
+                    self.show_all(&source);
                 }
             }
             EditorCall::Subscribe {
@@ -351,11 +394,12 @@ impl Editor {
     ) -> Result<Glance, String> {
         let path: PathBuf = self.open(path)?;
         let cursor: Uuid = self.inshie(agent, &path, cursor)?;
+        let source: Source = Source::File(path);
 
         let mut closed: bool = false;
         let mut unpressed: Option<usize> = None;
         for (index, key) in keys.iter().enumerate() {
-            let asked: Option<Asked> = match self.buffers.get_mut(&path) {
+            let asked: Option<Asked> = match self.buffers.get_mut(&source) {
                 Some(buffer) => buffer.press(&cursor, *key),
                 None => None,
             };
@@ -376,18 +420,18 @@ impl Editor {
 
         // NOTE: What Inshie edits is never said to anyone subscribed, since what is subscribed to
         // is what people edit, and an agent watching would otherwise be told of its own edits.
-        if let Some(buffer) = self.buffers.get_mut(&path) {
+        if let Some(buffer) = self.buffers.get_mut(&source) {
             buffer.take_made();
         }
         let glance: Option<Glance> = self
             .buffers
-            .get(&path)
+            .get(&source)
             .and_then(|buffer| Self::glance(buffer, &cursor, closed, unpressed, around));
         if closed {
             self.inshies.remove(&cursor);
-            self.drop_cursor(&cursor, &path);
+            self.drop_cursor(&cursor, &source);
         }
-        self.show_all(&path);
+        self.show_all(&source);
 
         return glance.ok_or_else(|| "The cursor is gone.".to_string());
     }
@@ -405,24 +449,26 @@ impl Editor {
         new: &str,
         around: usize,
     ) -> Result<Replaced, String> {
-        let opened: bool = Self::locate(path).is_ok_and(|path| self.buffers.contains_key(&path));
+        let opened: bool =
+            Self::locate(path).is_ok_and(|path| self.buffers.contains_key(&Source::File(path)));
         let path: PathBuf = self.open(path)?;
+        let source: Source = Source::File(path.clone());
 
         let found: bool = self
             .buffers
-            .get(&path)
+            .get(&source)
             .is_some_and(|buffer| !buffer.text().hits(old).is_empty());
         if !found {
             // NOTE: A file opened only to look for the text in is closed again, so that Inshie is
             // not left with a cursor in a file it did not change.
             if !opened {
-                self.buffers.remove(&path);
+                self.buffers.remove(&source);
             }
             return Ok(Replaced::builder().build());
         }
 
         let cursor: Uuid = self.inshie(agent, &path, CursorChoice::Own)?;
-        let buffer: &mut Buffer = match self.buffers.get_mut(&path) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(&source) {
             Some(buffer) => buffer,
             None => return Err("The file is not open.".to_string()),
         };
@@ -465,7 +511,7 @@ impl Editor {
             .hunks(hunks)
             .message(message)
             .build();
-        self.show_all(&path);
+        self.show_all(&source);
         return Ok(replaced);
     }
 
@@ -494,7 +540,7 @@ impl Editor {
             Some(cursor) => cursor,
             None => {
                 let cursor: Uuid = Uuid::new_v4();
-                if let Some(buffer) = self.buffers.get_mut(path) {
+                if let Some(buffer) = self.buffers.get_mut(&Source::File(path.to_path_buf())) {
                     buffer.add(cursor, Position::default(), CursorOwner::Inshie);
                 }
                 self.inshies.insert(
@@ -516,10 +562,17 @@ impl Editor {
     }
 
     /// Say the edits made to the file since they were last said to everyone subscribed to it.
-    fn notify(&mut self, path: &Path) {
-        let made: Vec<(Edit, String)> = match self.buffers.get_mut(path) {
+    ///
+    /// NOTE: What is typed in a prompt is never said, since it is nobody's but the client typing
+    /// it.
+    fn notify(&mut self, source: &Source) {
+        let made: Vec<(Edit, String)> = match self.buffers.get_mut(source) {
             Some(buffer) => buffer.take_made(),
             None => return,
+        };
+        let path: &Path = match source {
+            Source::File(path) => path,
+            Source::Prompt(_) => return,
         };
         if made.is_empty() {
             return;
@@ -570,7 +623,7 @@ impl Editor {
         return Some(
             Glance::builder()
                 .cursor(*cursor)
-                .path(buffer.path().to_path_buf())
+                .path(buffer.path().map(Path::to_path_buf).unwrap_or_default())
                 .closed(closed)
                 .unpressed(unpressed)
                 .mode(own.mode)
@@ -593,21 +646,29 @@ impl Editor {
         if !self.owns(&client, cursor) {
             return;
         }
-        let path: PathBuf = match self.viewers.get(cursor) {
-            Some(viewer) => viewer.path.clone(),
+        let source: Source = match self.viewers.get(cursor) {
+            Some(viewer) => viewer.source.clone(),
             None => return,
         };
-        let asked: Option<Asked> = match self.buffers.get_mut(&path) {
+        let asked: Option<Asked> = match self.buffers.get_mut(&source) {
             Some(buffer) => act(buffer, cursor),
             None => return,
         };
-        self.notify(&path);
+        self.notify(&source);
 
         match asked {
             Some(Asked::Clipboard(text)) => {
                 if let Some(viewer) = self.viewers.get(cursor) {
                     let params = ResponseParams::EditorClipboard(
                         EditorClipboardResponseParams::builder().text(text).build(),
+                    );
+                    self.send(viewer.request, params, false);
+                }
+            }
+            Some(Asked::Send(text)) => {
+                if let Some(viewer) = self.viewers.get(cursor) {
+                    let params = ResponseParams::EditorSent(
+                        EditorSentResponseParams::builder().text(text).build(),
                     );
                     self.send(viewer.request, params, false);
                 }
@@ -624,7 +685,7 @@ impl Editor {
             Some(Asked::Stop) | None => {}
         }
 
-        self.show_all(&path);
+        self.show_all(&source);
     }
 
     /// Scroll what the client moving the cursor is shown, moving the cursor just far enough to
@@ -637,7 +698,7 @@ impl Editor {
             Some(viewer) => viewer,
             None => return,
         };
-        let buffer: &mut Buffer = match self.buffers.get_mut(&viewer.path) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(&viewer.source) {
             Some(buffer) => buffer,
             None => return,
         };
@@ -659,26 +720,26 @@ impl Editor {
             None => return,
         };
 
-        self.drop_cursor(cursor, &viewer.path);
+        self.drop_cursor(cursor, &viewer.source);
         let params =
             ResponseParams::EditorClosed(EditorClosedResponseParams::builder().vim(vim).build());
         self.send(viewer.request, params, true);
-        self.show_all(&viewer.path);
+        self.show_all(&viewer.source);
     }
 
     /// Be done with every cursor the client was moving, since it has gone away.
     fn leave(&mut self, client: &Uuid) {
-        let cursors: Vec<(Uuid, PathBuf)> = self
+        let cursors: Vec<(Uuid, Source)> = self
             .viewers
             .iter()
             .filter(|(_, viewer)| viewer.client == *client)
-            .map(|(cursor, viewer)| (*cursor, viewer.path.clone()))
+            .map(|(cursor, viewer)| (*cursor, viewer.source.clone()))
             .collect();
 
-        for (cursor, path) in cursors {
+        for (cursor, source) in cursors {
             self.viewers.remove(&cursor);
-            self.drop_cursor(&cursor, &path);
-            self.show_all(&path);
+            self.drop_cursor(&cursor, &source);
+            self.show_all(&source);
         }
     }
 
@@ -687,16 +748,16 @@ impl Editor {
     ///
     /// NOTE: Those changes are kept for whoever opens the file next, since an agent which stops
     /// part of the way through has nobody to say that they would be lost to.
-    fn release_cursor(&mut self, cursor: &Uuid, path: &Path) {
-        let buffer: &mut Buffer = match self.buffers.get_mut(path) {
+    fn release_cursor(&mut self, cursor: &Uuid, source: &Source) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(source) {
             Some(buffer) => buffer,
             None => return,
         };
 
         buffer.remove(cursor);
         if buffer.is_empty() && !buffer.modified() {
-            log::info!("Closing {:?}.", path);
-            self.buffers.remove(path);
+            log::info!("Closing {:?}.", source);
+            self.buffers.remove(source);
         }
     }
 
@@ -704,16 +765,16 @@ impl Editor {
     /// it.
     ///
     /// NOTE: Changes which have not been written are thrown away along with the file.
-    fn drop_cursor(&mut self, cursor: &Uuid, path: &Path) {
-        let buffer: &mut Buffer = match self.buffers.get_mut(path) {
+    fn drop_cursor(&mut self, cursor: &Uuid, source: &Source) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(source) {
             Some(buffer) => buffer,
             None => return,
         };
 
         buffer.remove(cursor);
         if buffer.is_empty() {
-            log::info!("Closing {:?}.", path);
-            self.buffers.remove(path);
+            log::info!("Closing {:?}.", source);
+            self.buffers.remove(source);
         }
     }
 
@@ -734,11 +795,11 @@ impl Editor {
     }
 
     /// Show every client moving a cursor in the file what it now looks like.
-    fn show_all(&mut self, path: &Path) {
+    fn show_all(&mut self, source: &Source) {
         let cursors: Vec<Uuid> = self
             .viewers
             .iter()
-            .filter(|(_, viewer)| viewer.path == path)
+            .filter(|(_, viewer)| viewer.source == *source)
             .map(|(cursor, _)| *cursor)
             .collect();
 
@@ -753,7 +814,7 @@ impl Editor {
             Some(viewer) => viewer,
             None => return,
         };
-        let buffer: &mut Buffer = match self.buffers.get_mut(&viewer.path) {
+        let buffer: &mut Buffer = match self.buffers.get_mut(&viewer.source) {
             Some(buffer) => buffer,
             None => return,
         };
@@ -763,13 +824,19 @@ impl Editor {
         };
 
         // Scroll just far enough for the cursor to be shown.
-        let rows: usize = viewer.size.rows.max(1);
+        //
+        // NOTE: The whole of a prompt is shown, since how much of it fits is up to the client,
+        // which grows the box it is typed in along with it.
+        let line_count: usize = buffer.text().len();
+        let rows: usize = match viewer.source {
+            Source::File(_) => viewer.size.rows.max(1),
+            Source::Prompt(_) => line_count,
+        };
         if at.line < viewer.top {
             viewer.top = at.line;
         } else if at.line >= viewer.top + rows {
             viewer.top = at.line + 1 - rows;
         }
-        let line_count: usize = buffer.text().len();
         viewer.top = viewer.top.min(line_count.saturating_sub(1));
         let range: Range<usize> = viewer.top..(viewer.top + rows).min(line_count);
         let shown: Vec<String> = buffer.text().lines()[range.clone()].to_vec();
@@ -780,7 +847,7 @@ impl Editor {
             None => return,
         };
         let view: EditorView = EditorView::builder()
-            .path(buffer.path().to_path_buf())
+            .path(buffer.path().map(Path::to_path_buf))
             .cursor(*cursor)
             .top(viewer.top)
             .lines(shown)
@@ -789,6 +856,7 @@ impl Editor {
             .cursors(buffer.cursors())
             .command((own.mode == EditorMode::Command).then(|| own.command.clone()))
             .search((own.mode == EditorMode::Search).then(|| own.search.clone()))
+            .search_back(own.search_back)
             .message(own.message.clone())
             .modified(buffer.modified())
             .build();
@@ -829,8 +897,8 @@ mod tests {
     use crate::stop::Stop;
 
     use insh_api::{
-        CloseEditorRequestParams, CursorOwner, EditRequestParams, EditorKey,
-        EditorKeyRequestParams, Position, Request, RequestParams, ResponseParams,
+        CloseEditorRequestParams, CursorOwner, EditPromptRequestParams, EditRequestParams,
+        EditorKey, EditorKeyRequestParams, Position, Request, RequestParams, ResponseParams,
     };
     use rend::Size;
 
@@ -939,7 +1007,7 @@ mod tests {
         /// Return the cursor the client is moving, and the first line it is shown.
         fn shown(&self) -> (Position, usize) {
             let (cursor, viewer) = self.editor.viewers.iter().next().unwrap();
-            let buffer = self.editor.buffers.get(&viewer.path).unwrap();
+            let buffer = self.editor.buffers.get(&viewer.source).unwrap();
             (buffer.cursor(cursor).unwrap().at, viewer.top)
         }
 
@@ -1387,5 +1455,87 @@ mod tests {
         assert!(harness.editor.inshies.is_empty());
 
         remove_file(&path).unwrap();
+    }
+
+    /// Have the client type a prompt with the text in it already, and return the request it is
+    /// typed on along with its cursor.
+    fn prompt(harness: &mut Harness, text: &str) -> (Uuid, Uuid) {
+        let request: Request = Request::builder()
+            .params(RequestParams::EditPrompt(
+                EditPromptRequestParams::builder()
+                    .text(text.to_string())
+                    .build(),
+            ))
+            .build();
+        let uuid: Uuid = *request.uuid();
+        harness.ask(CLIENT, request);
+        let cursor: Uuid = *harness.editor.viewers.keys().next().unwrap();
+        (uuid, cursor)
+    }
+
+    /// A prompt is shown whole, however many lines it has.
+    #[test]
+    fn test_a_prompt_is_shown_whole() {
+        let mut harness: Harness = Harness::new();
+        let text: String = (0..30).map(|line| line.to_string() + "\n").collect();
+
+        prompt(&mut harness, &text);
+
+        let lines: Option<usize> = harness.responses_rx.try_iter().find_map(|response| {
+            match response.response().params() {
+                ResponseParams::EditorView(params) => {
+                    assert_eq!(params.view().path(), None);
+                    Some(params.view().lines().len())
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(lines, Some(31));
+    }
+
+    /// Enter in normal mode sends a prompt, which is said to the client on the request it is
+    /// typed on.
+    #[test]
+    fn test_a_prompt_is_sent() {
+        let mut harness: Harness = Harness::new();
+        let (request, cursor): (Uuid, Uuid) = prompt(&mut harness, "hi");
+
+        harness.press(CLIENT, cursor, EditorKey::Escape);
+        harness.press(CLIENT, cursor, EditorKey::Enter);
+
+        let sent: Option<String> = harness.responses_rx.try_iter().find_map(|response| {
+            match response.response().params() {
+                ResponseParams::EditorSent(params) if *response.response().uuid() == request => {
+                    Some(params.text().to_string())
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(sent.as_deref(), Some("hi"));
+    }
+
+    /// A prompt is nobody's but the client typing it, so it is neither listed, nor read, nor said
+    /// to anyone subscribed, and it is gone along with its cursor.
+    #[test]
+    fn test_a_prompt_is_nobody_elses() {
+        let mut harness: Harness = Harness::new();
+        let (edits_tx, edits_rx) = unbounded();
+        harness.editor.handle_call(EditorCall::Subscribe {
+            subscription: Uuid::from_u128(3),
+            paths: None,
+            edits_tx,
+        });
+        let (request, cursor): (Uuid, Uuid) = prompt(&mut harness, "");
+
+        harness.press(CLIENT, cursor, EditorKey::Char('x'));
+        let (reply_tx, reply_rx) = unbounded();
+        harness.editor.handle_call(EditorCall::List { reply_tx });
+
+        assert!(edits_rx.try_iter().next().is_none());
+        assert!(reply_rx.try_recv().unwrap().is_empty());
+
+        harness.close(CLIENT, request);
+
+        assert!(harness.editor.buffers.is_empty());
     }
 }

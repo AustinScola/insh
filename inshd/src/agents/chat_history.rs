@@ -1,6 +1,6 @@
 //! What has been said in a chat, the way the inference engine was told it.
 
-use ai_client::{Message, Role, ServerToolUse, Thought, ToolCall, ToolResult};
+use ai_client::{Block, Message, Role, ServerToolUse, ToolCall, ToolResult};
 use insh_db::chats;
 use insh_db::turns::{self, Round, Turn};
 use insh_db::DbConnPool;
@@ -39,14 +39,14 @@ impl ChatHistory {
                 "assistant" => messages.push(
                     Message::builder()
                         .role(Role::Assistant)
-                        .content(message.content)
+                        .blocks(vec![Block::Text(message.content)])
                         .build(),
                 ),
                 _ => {
                     messages.push(
                         Message::builder()
                             .role(Role::User)
-                            .content(message.content)
+                            .blocks(vec![Block::Text(message.content)])
                             .build(),
                     );
                     let turn: Option<&Turn> = turns
@@ -65,84 +65,68 @@ impl ChatHistory {
         return Ok(messages);
     }
 
-    /// Return the messages of a round: what the engine said, and what came of the tools it asked
-    /// for, when it asked for any.
+    /// Return the messages of a round: what the engine said, in the blocks it said it in, and what
+    /// came of the tools it asked for, when it asked for any.
     fn round(round: &Round) -> Vec<Message> {
-        let reply: Message = Message::builder()
-            .role(Role::Assistant)
-            .content(round.content.clone())
-            .thoughts(
-                round
-                    .thoughts
-                    .iter()
-                    .map(|thought| match thought {
-                        turns::Thought::Thinking { text, signature } => Thought::Thinking {
-                            text: text.clone(),
-                            signature: signature.clone(),
-                        },
-                        turns::Thought::Redacted { data } => {
-                            Thought::Redacted { data: data.clone() }
-                        }
-                    })
-                    .collect(),
-            )
-            .server_tool_uses(
-                round
-                    .server_tool_uses
-                    .iter()
-                    .map(|used| {
-                        ServerToolUse::builder()
-                            .id(used.call_id.clone())
-                            .name(used.name.clone())
-                            .input(used.input.clone())
-                            .result(used.result.clone())
-                            .build()
-                    })
-                    .collect(),
-            )
-            .tool_calls(
-                round
-                    .tool_calls
-                    .iter()
-                    .map(|call| {
+        let mut blocks: Vec<Block> = Vec::with_capacity(round.blocks.len());
+        let mut results: Vec<Block> = Vec::new();
+
+        for block in &round.blocks {
+            match block {
+                turns::Block::Text(text) => blocks.push(Block::Text(text.clone())),
+                turns::Block::Thinking { text, signature } => blocks.push(Block::Thinking {
+                    text: text.clone(),
+                    signature: signature.clone(),
+                }),
+                turns::Block::Redacted { data } => {
+                    blocks.push(Block::Redacted { data: data.clone() })
+                }
+                turns::Block::ToolUse(call) => {
+                    blocks.push(Block::ToolUse(
                         ToolCall::builder()
                             .id(call.call_id.clone())
                             .name(call.name.clone())
                             .input(call.input.clone())
                             .malformed(call.malformed.clone())
-                            .build()
-                    })
-                    .collect(),
-            )
+                            .build(),
+                    ));
+                    let result: ToolResult = match &call.result {
+                        Some(result) => ToolResult::builder()
+                            .id(call.call_id.clone())
+                            .content(result.content.clone())
+                            .is_error(result.is_error)
+                            .build(),
+                        None => ToolResult::builder()
+                            .id(call.call_id.clone())
+                            .content(UNFINISHED)
+                            .is_error(true)
+                            .build(),
+                    };
+                    results.push(Block::ToolResult(result));
+                }
+                turns::Block::ServerToolUse(used) => blocks.push(Block::ServerToolUse(
+                    ServerToolUse::builder()
+                        .id(used.call_id.clone())
+                        .name(used.name.clone())
+                        .input(used.input.clone())
+                        .result(used.result.clone())
+                        .build(),
+                )),
+            }
+        }
+
+        let reply: Message = Message::builder()
+            .role(Role::Assistant)
+            .blocks(blocks)
             .build();
 
-        if round.tool_calls.is_empty() {
+        if results.is_empty() {
             return vec![reply];
         }
 
-        let results: Vec<ToolResult> = round
-            .tool_calls
-            .iter()
-            .map(|call| match &call.result {
-                Some(result) => ToolResult::builder()
-                    .id(call.call_id.clone())
-                    .content(result.content.clone())
-                    .is_error(result.is_error)
-                    .build(),
-                None => ToolResult::builder()
-                    .id(call.call_id.clone())
-                    .content(UNFINISHED)
-                    .is_error(true)
-                    .build(),
-            })
-            .collect();
-
         return vec![
             reply,
-            Message::builder()
-                .role(Role::User)
-                .tool_results(results)
-                .build(),
+            Message::builder().role(Role::User).blocks(results).build(),
         ];
     }
 }
@@ -155,42 +139,62 @@ mod tests {
 
     use serde_json::json;
 
-    /// A round which used a tool is what the engine said and then what came of it, and a tool which
-    /// never finished is said to have failed.
+    /// A round which used a tool is what the engine said and then what came of it, in the blocks
+    /// the engine said it in, and a tool which never finished is said to have failed.
     #[test]
     fn test_a_round_with_tools() {
         let round: Round = Round::builder()
-            .content("Looking.")
             .duration_ms(10)
-            .tool_calls(vec![
-                StoredToolCall::builder()
-                    .call_id("1")
-                    .name("read-file")
-                    .input(json!({"path": "a"}))
-                    .result(Some(
-                        StoredToolResult::builder()
-                            .call_id("1")
-                            .content("text")
-                            .is_error(false)
-                            .duration_ms(3)
-                            .build(),
-                    ))
-                    .build(),
-                StoredToolCall::builder()
-                    .call_id("2")
-                    .name("run-bash")
-                    .input(json!({"command": "sleep 9"}))
-                    .build(),
+            .blocks(vec![
+                turns::Block::Text("Looking.".to_string()),
+                turns::Block::ToolUse(
+                    StoredToolCall::builder()
+                        .call_id("1")
+                        .name("read-file")
+                        .input(json!({"path": "a"}))
+                        .result(Some(
+                            StoredToolResult::builder()
+                                .call_id("1")
+                                .content("text")
+                                .is_error(false)
+                                .duration_ms(3)
+                                .build(),
+                        ))
+                        .build(),
+                ),
+                turns::Block::ToolUse(
+                    StoredToolCall::builder()
+                        .call_id("2")
+                        .name("run-bash")
+                        .input(json!({"command": "sleep 9"}))
+                        .build(),
+                ),
             ])
             .build();
 
         let messages: Vec<Message> = ChatHistory::round(&round);
 
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].content, "Looking.");
-        assert_eq!(messages[0].tool_calls.len(), 2);
-        assert_eq!(messages[1].tool_results[0].content, "text");
-        assert!(messages[1].tool_results[1].is_error);
-        assert_eq!(messages[1].tool_results[1].content, UNFINISHED);
+        assert_eq!(messages[0].blocks[0], Block::Text("Looking.".to_string()));
+        assert_eq!(messages[0].tool_calls().len(), 2);
+        assert_eq!(
+            messages[1].blocks,
+            vec![
+                Block::ToolResult(
+                    ToolResult::builder()
+                        .id("1")
+                        .content("text")
+                        .is_error(false)
+                        .build()
+                ),
+                Block::ToolResult(
+                    ToolResult::builder()
+                        .id("2")
+                        .content(UNFINISHED)
+                        .is_error(true)
+                        .build()
+                ),
+            ]
+        );
     }
 }

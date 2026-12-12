@@ -224,6 +224,12 @@ mod pane {
         pub fn hovers(&self, row: usize) -> Option<Hover> {
             self.state.hovers(row)
         }
+
+        /// Return which row of it is a line which is drawn as hovered while the mouse is over the
+        /// pane, which only a chat has.
+        pub fn divider_row(&self) -> Option<usize> {
+            self.state.divider_row()
+        }
     }
 
     /// What a pane is showing.
@@ -276,10 +282,11 @@ mod pane {
         }
 
         /// Return what has to be asked of the daemon once it is no longer shown, which is for a
-        /// file being edited to be done with.
+        /// file being edited, or the prompt of a chat, to be done with.
         pub fn close(&self) -> Option<Request> {
             match self {
                 Self::Editor(editor) => editor.close(),
+                Self::Chat(chat) => chat.close(),
                 _ => None,
             }
         }
@@ -562,6 +569,7 @@ mod pane {
         pub fn of_chat(effect: ChatEffect, dir: &Path) -> Option<Self> {
             match effect {
                 ChatEffect::Request(request) => Some(Self::Request(request)),
+                ChatEffect::Requests(requests) => Some(Self::Requests(requests)),
                 ChatEffect::Quit => Some(Self::Show(Box::new(Showing::Browser(
                     dir.to_path_buf(),
                     None,
@@ -672,6 +680,10 @@ mod state {
         /// The finder or searcher which a file is being edited from, along with the directory the
         /// pane was in, which are both gone back to once done.
         left_for_editor: Option<(Contents, PathBuf)>,
+        /// The directory the file creator was in when a file was edited from it, which is
+        /// browsed once done rather than the directory of the file, so that one file after another
+        /// can be edited from the same place.
+        edited_from_dir: Option<PathBuf>,
     }
 
     impl From<Props> for State {
@@ -692,6 +704,7 @@ mod state {
                 chat_aside: None,
                 left_for_program: None,
                 left_for_editor: None,
+                edited_from_dir: None,
             }
         }
     }
@@ -710,7 +723,11 @@ mod state {
 
         /// Return what has to be asked of the daemon once it has gone.
         pub fn close(&self) -> Option<Request> {
-            self.contents.close()
+            // NOTE: A chat which was left to look through the past ones is only ever aside while
+            // they are what is shown, which have nothing of their own to be done with.
+            self.contents
+                .close()
+                .or_else(|| self.chat_aside.as_ref().and_then(|chat| chat.close()))
         }
 
         /// Return what it holds.
@@ -787,6 +804,15 @@ mod state {
             }
         }
 
+        /// Return which row of it is a line which is drawn as hovered while the mouse is over the
+        /// pane.
+        pub fn divider_row(&self) -> Option<usize> {
+            match &self.contents {
+                Contents::Chat(chat) => chat.divider_row(),
+                _ => None,
+            }
+        }
+
         /// Return where in it looking back through it starts.
         pub fn copy_start(&self) -> Option<Location> {
             match &self.contents {
@@ -835,8 +861,11 @@ mod state {
                 if matches!(was, Contents::Finder(_) | Contents::Searcher(_)) {
                     self.left_for_program = Some(was);
                 }
-                self.chat_aside = None;
+                if let Some(chat) = self.chat_aside.take() {
+                    self.asked.extend(chat.close());
+                }
                 self.left_for_editor = None;
+                self.edited_from_dir = None;
 
                 match back {
                     // NOTE: It is told neither how big the pane is nor whether what is typed goes
@@ -940,6 +969,7 @@ mod state {
                 if let Some(chat) = self.chat_aside.as_mut() {
                     return match chat.handle(PaneContentsEvent::Response(response))? {
                         ChatEffect::Request(request) => Some(Effect::Request(request)),
+                        ChatEffect::Requests(requests) => Some(Effect::Requests(requests)),
                         ChatEffect::Bell => Some(Effect::Bell),
                         // Where the chat goes next is for whoever is looking at it to say.
                         ChatEffect::OpenHistory | ChatEffect::Quit => None,
@@ -1114,10 +1144,20 @@ mod state {
                         Contents::showing(showing.as_ref(), &self.layout, &self.config);
                     let was: Contents = std::mem::replace(&mut self.contents, contents);
                     asked.extend(was.close());
-                    if matches!(showing.as_ref(), Showing::Editor(..))
-                        && matches!(was, Contents::Finder(_) | Contents::Searcher(_))
-                    {
-                        self.left_for_editor = Some((was, was_dir));
+                    // NOTE: Nor is there any going back to a chat which was left to look through
+                    // the past ones once something else is shown.
+                    if let Some(chat) = self.chat_aside.take() {
+                        asked.extend(chat.close());
+                    }
+                    if matches!(showing.as_ref(), Showing::Editor(..)) {
+                        self.edited_from_dir = None;
+                        match was {
+                            Contents::Finder(_) | Contents::Searcher(_) => {
+                                self.left_for_editor = Some((was, was_dir));
+                            }
+                            Contents::FileCreator(_) => self.edited_from_dir = Some(was_dir),
+                            _ => {}
+                        }
                     }
                     self.tell_new_contents_about_focus();
 
@@ -1136,10 +1176,12 @@ mod state {
                         self.tell_contents_about_focus()
                     }
                     None => {
-                        let dir: PathBuf = path.parent()?.to_path_buf();
+                        let parent: PathBuf = path.parent()?.to_path_buf();
+                        let dir: PathBuf = self.edited_from_dir.take().unwrap_or(parent.clone());
                         // NOTE: A new file which was left without being written is not there to
-                        // be selected.
-                        let file: Option<PathBuf> = Some(path).filter(|path| path.exists());
+                        // be selected, and neither is one which is not in the directory browsed.
+                        let file: Option<PathBuf> =
+                            Some(path).filter(|path| path.exists() && parent == dir);
                         self.asked(Asked::Show(Box::new(Showing::Browser(dir, file))))
                     }
                 },
@@ -1174,8 +1216,11 @@ mod state {
                     Some(Effect::Request(request))
                 }
                 Asked::NewChat => {
-                    self.back_to_chat()?.start_new();
-                    None
+                    let requests: Vec<Request> = self.back_to_chat()?.start_new();
+                    match requests.is_empty() {
+                        true => None,
+                        false => Some(Effect::Requests(requests)),
+                    }
                 }
             }
         }
@@ -1233,11 +1278,11 @@ mod tests {
     use file_type::FileType;
     use insh_api::{
         AiStatusResponseParams, Chat, ChatMessage, ChatResponseParams, ChatRole,
-        DeleteChatResponseParams, EditorClosedResponseParams, EditorCursor, EditorMode, EditorView,
-        EditorViewResponseParams, FindFilesResponseParams, GetChatResponseParams,
-        GetFilesResponseParams, ListChatsResponseParams, PaneKind, PaneLayout, PaneScreen,
-        Position, Request, RequestParams, Response, ResponseParams, SearchPhraseResponseParams,
-        SuggestFileResponseParams,
+        DeleteChatResponseParams, EditorClosedResponseParams, EditorCursor, EditorMode,
+        EditorSentResponseParams, EditorView, EditorViewResponseParams, FindFilesResponseParams,
+        GetChatResponseParams, GetFilesResponseParams, ListChatsResponseParams, PaneKind,
+        PaneLayout, PaneScreen, Position, Request, RequestParams, Response, ResponseParams,
+        SearchPhraseResponseParams, SuggestFileResponseParams,
     };
     use path_finder::Entry as PathEntry;
     use phrase_searcher::{FileHit, LineHit};
@@ -1331,32 +1376,79 @@ mod tests {
     /// Return a pane with a chat in it which has said something, along with the request for the
     /// reply.
     fn chatting() -> (Pane, Request) {
+        let (pane, _, reply): (Pane, Request, Request) = chatting_in_prompt();
+        (pane, reply)
+    }
+
+    /// Return a pane with a chat in it which has said something, along with the request for the
+    /// prompt what to say is typed in and the request for the reply.
+    fn chatting_in_prompt() -> (Pane, Request, Request) {
         let mut pane: Pane = browsing(20, 60, files(1, None));
 
         let requests: Vec<Request> = match press(&mut pane, 'a') {
             Some(Effect::Requests(requests)) => requests,
             _ => panic!("Expected the chat to ask whether there is anything to chat with."),
         };
-        pane.handle(Event::Response(
+        let prompt: Request = match pane.handle(Event::Response(
             Response::builder()
                 .uuid(*requests[0].uuid())
                 .params(ResponseParams::AiStatus(
                     AiStatusResponseParams::builder().configured(true).build(),
                 ))
                 .build(),
-        ));
-
-        press(&mut pane, 'h');
-        press(&mut pane, 'i');
-        let request: Request = match pane.handle(Event::TermEvent(TermEvent::KeyEvent(KeyEvent {
-            key: Key::CarriageReturn,
-            mods: KeyMods::NONE,
-        }))) {
+        )) {
             Some(Effect::Request(request)) => request,
-            _ => panic!("Expected a reply to be asked for."),
+            _ => panic!("Expected a prompt to be asked for."),
         };
 
-        (pane, request)
+        let reply: Request = sent(&mut pane, &prompt, "hi").expect("Expected a reply to be asked.");
+
+        (pane, prompt, reply)
+    }
+
+    /// Have the daemon say that the text was sent from the prompt, and return the request which
+    /// the pane makes for it, if it makes one.
+    fn sent(pane: &mut Pane, prompt: &Request, text: &str) -> Option<Request> {
+        match pane.handle(Event::Response(
+            Response::builder()
+                .uuid(*prompt.uuid())
+                .params(ResponseParams::EditorSent(
+                    EditorSentResponseParams::builder()
+                        .text(text.to_string())
+                        .build(),
+                ))
+                .build(),
+        )) {
+            Some(Effect::Request(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Show the pane that the text is typed in the prompt, with the cursor after the end of it.
+    fn typed_in_prompt(pane: &mut Pane, prompt: &Request, text: &str) {
+        let cursor: Uuid = Uuid::from_u128(3);
+        pane.handle(Event::Response(
+            Response::builder()
+                .uuid(*prompt.uuid())
+                .params(ResponseParams::EditorView(
+                    EditorViewResponseParams::builder()
+                        .view(
+                            EditorView::builder()
+                                .cursor(cursor)
+                                .top(0)
+                                .lines(vec![text.to_string()])
+                                .line_count(1)
+                                .cursors(vec![EditorCursor::builder()
+                                    .cursor(cursor)
+                                    .at(Position::new(0, text.chars().count()))
+                                    .mode(EditorMode::Insert)
+                                    .build()])
+                                .build(),
+                        )
+                        .build(),
+                ))
+                .build(),
+        ));
     }
 
     /// Press the key with the modifiers in the pane.
@@ -1507,10 +1599,9 @@ mod tests {
     }
 
     /// Say something in the pane, and return which chat it says it is going to.
-    fn said_in(pane: &mut Pane) -> Option<i64> {
-        press(pane, 'x');
-        match press_with(pane, Key::CarriageReturn, KeyMods::NONE) {
-            Some(Effect::Request(request)) => match request.params() {
+    fn said_in(pane: &mut Pane, prompt: &Request) -> Option<i64> {
+        match sent(pane, prompt, "x") {
+            Some(request) => match request.params() {
                 RequestParams::Chat(params) => params.chat_id(),
                 _ => panic!("Expected a reply to be asked for."),
             },
@@ -1524,7 +1615,7 @@ mod tests {
         deleted_chat: i64,
         expected: Option<i64>,
     ) {
-        let (mut pane, reply): (Pane, Request) = chatting();
+        let (mut pane, prompt, reply): (Pane, Request, Request) = chatting_in_prompt();
         replied(&mut pane, &reply, 7);
         assert!(drawn(&pane).contains("the reply"));
         press_with(&mut pane, Key::Char('h'), KeyMods::CONTROL);
@@ -1533,17 +1624,17 @@ mod tests {
         press_with(&mut pane, Key::Char('q'), KeyMods::CONTROL);
 
         assert_eq!(drawn(&pane).contains("the reply"), expected.is_some());
-        assert_eq!(said_in(&mut pane), expected);
+        assert_eq!(said_in(&mut pane, &prompt), expected);
     }
 
     #[test]
     fn test_a_chat_is_forgotten_when_another_pane_deletes_it() {
-        let (mut pane, reply): (Pane, Request) = chatting();
+        let (mut pane, prompt, reply): (Pane, Request, Request) = chatting_in_prompt();
         replied(&mut pane, &reply, 7);
 
         deleted(&mut pane, Uuid::from_u128(999), 7);
 
-        assert_eq!(said_in(&mut pane), None);
+        assert_eq!(said_in(&mut pane, &prompt), None);
     }
 
     #[test]
@@ -1589,7 +1680,6 @@ mod tests {
     #[test_case(Some('f'), "abc"; "the finder")]
     #[test_case(Some('s'), "abc"; "the searcher")]
     #[test_case(Some('c'), "abc"; "the file creator")]
-    #[test_case(Some('a'), "abc"; "a chat")]
     fn test_nothing_is_yellow_in_a_pane_what_is_typed_does_not_go_to(
         open: Option<char>,
         typed: &str,
@@ -1680,8 +1770,8 @@ mod tests {
 
     #[test]
     fn test_copy_mode_starts_where_a_chat_is_typed() {
-        let (mut pane, _): (Pane, Request) = chatting();
-        type_in(&mut pane, "abc");
+        let (mut pane, prompt, _): (Pane, Request, Request) = chatting_in_prompt();
+        typed_in_prompt(&mut pane, &prompt, "abc");
 
         // The footer is on the last row, and the box is just above it.
         assert_eq!(copy_start(&pane), (18, 3));
@@ -2420,7 +2510,7 @@ mod tests {
                     EditorViewResponseParams::builder()
                         .view(
                             EditorView::builder()
-                                .path(PathBuf::from("/tmp/aaa"))
+                                .path(Some(PathBuf::from("/tmp/aaa")))
                                 .cursor(cursor)
                                 .top(0)
                                 .lines(vec![String::from("hello")])

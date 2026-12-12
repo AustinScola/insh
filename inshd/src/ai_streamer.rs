@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::tools::{Called, ToolContext, Toolbox};
 
 use ai_client::{
-    AiClient, ChatOptions, ChatStream, Chunk, Effort, Message, Role, ToolChoice, ToolDefinition,
-    ToolResult, Usage,
+    AiClient, Block, ChatOptions, ChatStream, Chunk, Effort, Message, Role, ToolCall, ToolChoice,
+    ToolDefinition, ToolResult, Usage,
 };
 
 use crossbeam::channel::Sender;
@@ -170,7 +170,8 @@ impl AiStreamer {
                 recorder.round(&reply, &usage, asked.elapsed());
             }
 
-            if reply.tool_calls.is_empty() {
+            let calls: Vec<ToolCall> = reply.tool_calls();
+            if calls.is_empty() {
                 messages.push(reply);
                 break;
             }
@@ -180,13 +181,13 @@ impl AiStreamer {
                     .usage(progress.usage)
                     .context(progress.context)
                     .duration(progress.started.elapsed())
-                    .activity(self.toolbox.activity(&reply.tool_calls))
+                    .activity(self.toolbox.activity(&calls))
                     .build(),
             );
             if self.gone() {
                 return messages;
             }
-            let called: Vec<Called> = self.toolbox.call_all(&reply.tool_calls, &self.context);
+            let called: Vec<Called> = self.toolbox.call_all(&calls, &self.context);
             if let Some(recorder) = &self.recorder {
                 recorder.results(&called);
             }
@@ -196,7 +197,7 @@ impl AiStreamer {
             messages.push(
                 Message::builder()
                     .role(Role::User)
-                    .tool_results(results)
+                    .blocks(results.into_iter().map(Block::ToolResult).collect())
                     .build(),
             );
         }

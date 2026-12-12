@@ -16,6 +16,7 @@ pub mod dir_history;
 pub mod find_history;
 mod helpers;
 mod psql;
+pub mod query;
 mod schema;
 pub mod search_history;
 pub mod turns;

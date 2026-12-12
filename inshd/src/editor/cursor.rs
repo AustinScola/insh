@@ -39,9 +39,16 @@ pub struct Cursor {
     /// What has been typed of a search.
     #[builder(default)]
     pub search: String,
+    /// Whether the search being typed goes up rather than down.
+    #[builder(default)]
+    pub search_back: bool,
     /// What was searched for last.
     #[builder(default)]
     pub searched: Option<String>,
+    /// Whether what was searched for last was searched for going up rather than down, which is
+    /// the way n goes and the other way from the way N goes.
+    #[builder(default)]
+    pub searched_back: bool,
     /// How many times to do what the next key does, while one is being typed.
     #[builder(default)]
     pub count: Option<usize>,

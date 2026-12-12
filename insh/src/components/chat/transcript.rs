@@ -116,9 +116,10 @@ mod transcript {
                         for line in Self::wrap(text, columns) {
                             let mut yarn: Yarn = Yarn::from(line);
                             yarn.resize(columns);
-                            // What you said is set apart by what it is on.
-                            yarn.color(Color::InvertedText.into());
-                            yarn.background(Color::SaidBackground.into());
+                            // What you said is set apart by its color, and is bold so that it
+                            // can be read on any background.
+                            yarn.color(Color::SaidText.into());
+                            yarn.bold();
                             lines.push(yarn);
                         }
                     }
