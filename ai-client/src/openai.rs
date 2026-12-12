@@ -1,5 +1,6 @@
 //! The OpenAI chat completions API, which Ollama and LM Studio also speak.
 
+use super::block::Block;
 use super::client::ChatOptions;
 use super::delta::Delta;
 use super::error::ChatError;
@@ -69,42 +70,48 @@ impl OpenAi {
 
     /// Return a message the way this API takes it, which can be more than one.
     ///
-    /// The result of each tool is a message of its own here. Thinking is never sent back, since
-    /// nothing which speaks this API asks for it.
+    /// The result of each tool is a message of its own here, and the text of a message is one
+    /// field rather than blocks of its own. Thinking is never sent back, since nothing which
+    /// speaks this API asks for it, and neither is a tool the engine used itself, since nothing
+    /// which speaks it has any.
     fn messages(message: &Message) -> Vec<Value> {
         let mut messages: Vec<Value> = Vec::new();
+        let mut text: String = String::new();
+        let mut calls: Vec<Value> = Vec::new();
+        let mut results: bool = false;
 
-        for result in &message.tool_results {
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": result.id,
-                "content": result.content,
-            }));
+        for block in &message.blocks {
+            match block {
+                Block::Text(said) => text.push_str(said),
+                Block::ToolResult(result) => {
+                    results = true;
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": result.id,
+                        "content": result.content,
+                    }));
+                }
+                Block::ToolUse(call) => calls.push(json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        // The input is a string of JSON here rather than JSON.
+                        "arguments": call.input.to_string(),
+                    },
+                })),
+                Block::Thinking { .. } | Block::Redacted { .. } | Block::ServerToolUse(_) => {}
+            }
         }
 
-        if !message.tool_calls.is_empty() {
-            let calls: Vec<Value> = message
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    json!({
-                        "id": call.id,
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            // The input is a string of JSON here rather than JSON.
-                            "arguments": call.input.to_string(),
-                        },
-                    })
-                })
-                .collect();
-            let content: Value = match message.content.is_empty() {
+        if !calls.is_empty() {
+            let content: Value = match text.is_empty() {
                 true => Value::Null,
-                false => json!(message.content),
+                false => json!(text),
             };
             messages.push(json!({"role": message.role, "content": content, "tool_calls": calls}));
-        } else if !message.content.is_empty() || message.tool_results.is_empty() {
-            messages.push(json!({"role": message.role, "content": message.content}));
+        } else if !text.is_empty() || !results {
+            messages.push(json!({"role": message.role, "content": text}));
         }
 
         return messages;
@@ -165,7 +172,10 @@ impl OpenAi {
             .and_then(Value::as_str)
         {
             if !text.is_empty() {
-                deltas.push(Delta::Text(text.to_string()));
+                deltas.push(Delta::Text {
+                    index: None,
+                    text: text.to_string(),
+                });
             }
         }
 
@@ -247,7 +257,7 @@ mod tests {
 
     #[test_case(
         r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-        vec![Delta::Text("hi".to_string())];
+        vec![Delta::Text { index: None, text: "hi".to_string() }];
         "a content delta"
     )]
     #[test_case("[DONE]", vec![Delta::Done]; "the end of the reply")]
@@ -294,7 +304,10 @@ mod tests {
 
     #[test]
     fn test_instructions_come_first_as_a_message() {
-        let messages = vec![Message::builder().role(Role::User).content("hi").build()];
+        let messages = vec![Message::builder()
+            .role(Role::User)
+            .blocks(vec![Block::Text("hi".to_string())])
+            .build()];
 
         let with = OpenAi::body(
             "m",
@@ -321,18 +334,22 @@ mod tests {
         let messages = vec![
             Message::builder()
                 .role(Role::Assistant)
-                .tool_calls(vec![ToolCall::builder()
-                    .id("call_1")
-                    .name("web_search")
-                    .input(json!({"query": "q"}))
-                    .build()])
+                .blocks(vec![Block::ToolUse(
+                    ToolCall::builder()
+                        .id("call_1")
+                        .name("web_search")
+                        .input(json!({"query": "q"}))
+                        .build(),
+                )])
                 .build(),
             Message::builder()
                 .role(Role::User)
-                .tool_results(vec![ToolResult::builder()
-                    .id("call_1")
-                    .content("Results.")
-                    .build()])
+                .blocks(vec![Block::ToolResult(
+                    ToolResult::builder()
+                        .id("call_1")
+                        .content("Results.")
+                        .build(),
+                )])
                 .build(),
         ];
         let options = ChatOptions::builder()

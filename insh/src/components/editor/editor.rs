@@ -160,7 +160,7 @@ mod editor {
         }
 
         /// Return the key which was pressed, the way the daemon is told it.
-        fn key(key_event: KeyEvent) -> Option<EditorKey> {
+        pub fn key(key_event: KeyEvent) -> Option<EditorKey> {
             let KeyEvent { key, mods } = key_event;
 
             let key: EditorKey = match key {
@@ -308,15 +308,19 @@ mod state {
             let view: &EditorView = self.view.as_ref()?;
             let prompt: String = match (view.command(), view.search()) {
                 (Some(command), _) => format!(":{}", command),
-                (None, Some(search)) => format!("/{}", search),
+                (None, Some(search)) => match view.search_back() {
+                    true => format!("?{}", search),
+                    false => format!("/{}", search),
+                },
                 (None, None) => return None,
             };
 
             let mut yarn = Yarn::from(prompt);
             yarn.resize(columns);
             yarn.color(Color::InvertedText.into());
-            yarn.background(Color::Highlight.into());
-            yarn.background_before(Color::LabelHighlight.into(), 1);
+            let focused: bool = !self.pane_unfocused;
+            yarn.background(Color::highlight(focused).into());
+            yarn.background_before(Color::label_highlight(focused).into(), 1);
 
             Some(Fabric::from(yarn))
         }
@@ -831,7 +835,7 @@ mod tests {
         let open: Request = editor.open();
 
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(lines.iter().map(|line| line.to_string()).collect())
@@ -857,7 +861,7 @@ mod tests {
     /// Show the editor its cursor moved to the position.
     fn moving(editor: &mut Editor, open: &Request, lines: &[&str], at: Position) {
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(lines.iter().map(|line| line.to_string()).collect())
@@ -936,7 +940,7 @@ mod tests {
     ) {
         let (mut editor, open): (Editor, Request) = showing(&["abc"], Position::new(0, 0));
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(vec![String::from("abc")])
@@ -970,6 +974,47 @@ mod tests {
         );
     }
 
+    #[test_case(true, 0, Color::LabelHighlight; "the colon while the pane is focused")]
+    #[test_case(true, 1, Color::Highlight; "the command while the pane is focused")]
+    #[test_case(false, 0, Color::UnfocusedHighlight; "the colon while the pane is not focused")]
+    #[test_case(false, 1, Color::InvertedBackground; "the command while the pane is not focused")]
+    fn test_a_command_is_only_yellow_while_the_pane_is_focused(
+        focused: bool,
+        column: usize,
+        expected: Color,
+    ) {
+        let (mut editor, open): (Editor, Request) = showing(&["abc"], Position::new(0, 0));
+        let view: EditorView = EditorView::builder()
+            .path(Some(PathBuf::from("/tmp/file")))
+            .cursor(CURSOR)
+            .top(0)
+            .lines(vec![String::from("abc")])
+            .line_count(1)
+            .cursors(vec![EditorCursor::builder()
+                .cursor(CURSOR)
+                .at(Position::new(0, 0))
+                .mode(EditorMode::Command)
+                .build()])
+            .command(Some(String::from("wq")))
+            .build();
+        editor.handle(Event::Response(
+            Response::builder()
+                .uuid(*open.uuid())
+                .params(ResponseParams::EditorView(
+                    EditorViewResponseParams::builder().view(view).build(),
+                ))
+                .build(),
+        ));
+        editor.handle(Event::SetFocus { focused });
+
+        let fabric: Fabric = editor.render(SIZE);
+
+        assert_eq!(
+            fabric.spot(SIZE.rows - 1, column).style().background(),
+            Some(expected.into())
+        );
+    }
+
     #[test_case(true, Color::Highlight, Color::OtherCursor; "while the pane is focused")]
     #[test_case(false, Color::InvertedBackground, Color::UnfocusedHighlight; "while it is not")]
     fn test_the_cursor_is_white_and_the_others_gray_while_the_pane_is_not_focused(
@@ -979,7 +1024,7 @@ mod tests {
     ) {
         let (mut editor, open): (Editor, Request) = showing(&["abc"], Position::new(0, 0));
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(vec![String::from("abc")])
@@ -1034,7 +1079,7 @@ mod tests {
     fn test_each_piece_of_the_code_is_colored(column: usize, expected: Option<Color>) {
         let (mut editor, open): (Editor, Request) = showing(&["fn x\tfn"], Position::new(0, 3));
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(vec![String::from("fn x\tfn")])
@@ -1117,11 +1162,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_a_search_is_drawn_where_the_footer_is() {
+    #[test_case(false, "/bc"; "down")]
+    #[test_case(true, "?bc"; "up")]
+    fn test_a_search_is_drawn_where_the_footer_is(back: bool, expected: &str) {
         let (mut editor, open): (Editor, Request) = showing(&["abc"], Position::new(0, 0));
         let view: EditorView = EditorView::builder()
-            .path(PathBuf::from("/tmp/file"))
+            .path(Some(PathBuf::from("/tmp/file")))
             .cursor(CURSOR)
             .top(0)
             .lines(vec![String::from("abc")])
@@ -1132,6 +1178,7 @@ mod tests {
                 .mode(EditorMode::Search)
                 .build()])
             .search(Some(String::from("bc")))
+            .search_back(back)
             .build();
         editor.handle(Event::Response(
             Response::builder()
@@ -1144,7 +1191,7 @@ mod tests {
 
         let fabric: Fabric = editor.render(SIZE);
 
-        assert_eq!(fabric.text(SIZE.rows - 1, 0..3), "/bc");
+        assert_eq!(fabric.text(SIZE.rows - 1, 0..3), expected);
         assert_eq!(
             fabric.spot(1, 0).style().background(),
             Some(Color::UnfocusedHighlight.into())

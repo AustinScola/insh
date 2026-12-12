@@ -21,7 +21,7 @@ The editor is a modal editor heavily inspired by vim.
 ## Normal Mode
 | Command                | Description                                          |
 |------------------------|------------------------------------------------------|
-| `[modifier]<Movement>` | Move the cursor.                                     |
+| `[Modifier]<Movement>` | Move the cursor.                                     |
 | `:`                    | Enter command mode.                                  |
 | `i`                    | Enter insert mode.                                   |
 | `a`                    | Insert after the cursor.                             |
@@ -32,17 +32,22 @@ The editor is a modal editor heavily inspired by vim.
 | `V`                    | Enter visual line mode.                              |
 | `<Ctrl>-v`             | Enter visual block mode.                             |
 | ` `                    | Insert a space.                                      |
-| `y<movement>`          | Yank.                                                |
+| `[Modifier]>>`         | Indent the line.                                     |
+| `[Modifier]<<`         | Dedent the line.                                     |
+| `><Movement>`          | Indent the line.                                     |
+| `<<Movement>`          | Dedent the line.                                     |
+| `y<Movement>`          | Yank.                                                |
 | `yy`                   | Yank the line.                                       |
 | `p`                    | Paste after.                                         |
 | `P`                    | Paste before.                                        |
 | `x`                    | Delete a character.                                  |
-| `d<movement>`          | Delete the movement.                                 |
+| `d<Movement>`          | Delete the movement.                                 |
 | `dd`                   | Delete the line.                                     |
 | `r`                    | Replace a character.                                 |
 | `u`                    | Undo.                                                |
 | `<Ctrl>-r`             | Redo.                                                |
 | `/`                    | Enter search mode.                                   |
+| `?`                    | Enter reverse search mode.                           |
 | `n`                    | Go to next search hit.                               |
 | `N`                    | Go to previous search hit.                           |
 
@@ -61,6 +66,8 @@ The editor is a modal editor heavily inspired by vim.
 | `q`     | Quit (refuse if there are unwritten changes).                 |
 | `q!`    | Quit (even if there are unwritten changes).                   |
 | `wq`    | Write and quit.                                               |
+| `e`     | Reload the file.                                              |
+| `e!`    | Reload the file (even if there are unwritten changes).        |
 | `vim`   | Open the file in vim (refuse if there are unwritten changes). |
 | `vim!`  | Open the file in vim (even if there are unwritten changes).   |
 
@@ -80,7 +87,7 @@ Visual modes share many of the same commands.
 | Command                | Description                                  |
 |------------------------|----------------------------------------------|
 | `<Esc>`                | Enter normal mode.                           |
-| `[modifier]<Movement>` | Move the cursor.                             |
+| `[Modifier]<Movement>` | Move the cursor.                             |
 | `y`                    | Yank.                                        |
 | `Y`                    | Yank to clipboard.                           |
 | `x` \| `d`             | Delete the selection.                        |
@@ -88,6 +95,8 @@ Visual modes share many of the same commands.
 | `U`                    | Uppercase the selection.                     |
 | `r`                    | Replace the selection.                       |
 | `p`                    | Replace the selection with the paste buffer. |
+| `[Modifier]>`          | Indent.                                      |
+| `[Modifier]<`          | Dedent.                                      |
 
 ## Visual Mode
 | Command    | Description              |
@@ -115,6 +124,14 @@ Visual modes share many of the same commands.
 | `<Printable>` | Add the printable character to the search. |
 | `<Backspace>` | Backspace.                                 |
 
+## Reverse Search Mode
+| Command       | Description                                |
+|---------------|--------------------------------------------|
+| `<Esc>`       | Cancel the search and enter normal mode.   |
+| `<Enter>`     | Go to the previous hit.                    |
+| `<Printable>` | Add the printable character to the search. |
+| `<Backspace>` | Backspace.                                 |
+
 ## Modifiers
 | Modifier | Description                                       |
 |----------|---------------------------------------------------|
@@ -137,3 +154,4 @@ Visual modes share many of the same commands.
 | `$`         | End of line.                                             |
 | `J` \| `G`  | End of file or line number if a number modifier is used. |
 | `K` \| `gg` | Beginning of file.                                       |
+| `%`         | Go to the matching brace.                                |

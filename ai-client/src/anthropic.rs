@@ -1,11 +1,12 @@
 //! The Anthropic messages API.
 
+use super::block::Block;
 use super::client::ChatOptions;
 use super::delta::Delta;
 use super::error::ChatError;
 use super::message::Message;
 use super::sse::SseEvent;
-use super::tool::{Thought, ToolChoice};
+use super::tool::ToolChoice;
 use super::usage::Usage;
 
 use serde_json::{json, Value};
@@ -122,59 +123,47 @@ impl Anthropic {
 
     /// Return a message the way this API takes it.
     ///
-    /// A message which is only text is sent as text. Anything else is a list of blocks: what was
-    /// thought comes first, the results of tools have to come before any text, and the tools which
-    /// were asked for come after it.
+    /// A message which is only text is sent as text. Anything else is a list of blocks, in the
+    /// order they came, which is what the engine checks what it thought against.
     fn message(message: &Message) -> Value {
-        if message.thoughts.is_empty()
-            && message.server_tool_uses.is_empty()
-            && message.tool_calls.is_empty()
-            && message.tool_results.is_empty()
-        {
-            return json!({"role": message.role, "content": message.content});
+        if let [Block::Text(text)] = message.blocks.as_slice() {
+            return json!({"role": message.role, "content": text});
         }
 
-        let mut blocks: Vec<Value> = Vec::new();
+        let mut blocks: Vec<Value> = Vec::with_capacity(message.blocks.len());
 
-        for thought in &message.thoughts {
-            blocks.push(match thought {
-                Thought::Thinking { text, signature } => {
-                    json!({"type": "thinking", "thinking": text, "signature": signature})
+        for block in &message.blocks {
+            match block {
+                Block::Text(text) => blocks.push(json!({"type": "text", "text": text})),
+                Block::Thinking { text, signature } => blocks
+                    .push(json!({"type": "thinking", "thinking": text, "signature": signature})),
+                Block::Redacted { data } => {
+                    blocks.push(json!({"type": "redacted_thinking", "data": data}))
                 }
-                Thought::Redacted { data } => json!({"type": "redacted_thinking", "data": data}),
-            });
-        }
-
-        for used in &message.server_tool_uses {
-            blocks.push(json!({
-                "type": "server_tool_use",
-                "id": used.id,
-                "name": used.name,
-                "input": used.input,
-            }));
-            blocks.push(used.result.clone());
-        }
-
-        for result in &message.tool_results {
-            blocks.push(json!({
-                "type": "tool_result",
-                "tool_use_id": result.id,
-                "content": result.content,
-                "is_error": result.is_error,
-            }));
-        }
-
-        if !message.content.is_empty() {
-            blocks.push(json!({"type": "text", "text": message.content}));
-        }
-
-        for call in &message.tool_calls {
-            blocks.push(json!({
-                "type": "tool_use",
-                "id": call.id,
-                "name": call.name,
-                "input": call.input,
-            }));
+                Block::ToolUse(call) => blocks.push(json!({
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": call.input,
+                })),
+                Block::ToolResult(result) => blocks.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": result.id,
+                    "content": result.content,
+                    "is_error": result.is_error,
+                })),
+                // NOTE: What came of a tool the engine used itself is a block of its own right
+                // after the use of it, which is how the engine sent it.
+                Block::ServerToolUse(used) => {
+                    blocks.push(json!({
+                        "type": "server_tool_use",
+                        "id": used.id,
+                        "name": used.name,
+                        "input": used.input,
+                    }));
+                    blocks.push(used.result.clone());
+                }
+            }
         }
 
         return json!({"role": message.role, "content": blocks});
@@ -264,7 +253,10 @@ impl Anthropic {
                 // A model which thinks before it answers sends what it is thinking as well as the
                 // answer, and the two are kept apart.
                 let delta: Option<Delta> = match delta.get("type").and_then(Value::as_str) {
-                    Some("text_delta") => field("text").map(Delta::Text),
+                    Some("text_delta") => field("text").map(|text| Delta::Text {
+                        index: Some(index),
+                        text,
+                    }),
                     Some("thinking_delta") => field("thinking").map(|text| Delta::Thinking {
                         index: Some(index),
                         text,
@@ -329,6 +321,14 @@ mod tests {
     use crate::message::Role;
     use crate::tool::{ServerToolUse, ToolCall, ToolDefinition, ToolResult};
 
+    /// Return a message of nothing but text.
+    fn said(role: Role, text: &str) -> Message {
+        return Message::builder()
+            .role(role)
+            .blocks(vec![Block::Text(text.to_string())])
+            .build();
+    }
+
     use test_case::test_case;
 
     /// Return an event carrying data.
@@ -341,7 +341,7 @@ mod tests {
 
     #[test_case(
         r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
-        vec![Delta::Text("hi".to_string())];
+        vec![Delta::Text { index: Some(0), text: "hi".to_string() }];
         "a text delta"
     )]
     #[test_case(
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn test_instructions_are_a_field_of_their_own() {
-        let messages = vec![Message::builder().role(Role::User).content("hi").build()];
+        let messages = vec![said(Role::User, "hi")];
 
         let with = Anthropic::body(
             "m",
@@ -443,26 +443,32 @@ mod tests {
     #[test]
     fn test_a_conversation_which_used_a_tool() {
         let messages = vec![
-            Message::builder().role(Role::User).content("hi").build(),
+            said(Role::User, "hi"),
             Message::builder()
                 .role(Role::Assistant)
-                .content("Looking.")
-                .thoughts(vec![Thought::Thinking {
-                    text: "Hm.".to_string(),
-                    signature: "sig".to_string(),
-                }])
-                .tool_calls(vec![ToolCall::builder()
-                    .id("toolu_1")
-                    .name("web_search")
-                    .input(json!({"query": "q"}))
-                    .build()])
+                .blocks(vec![
+                    Block::Thinking {
+                        text: "Hm.".to_string(),
+                        signature: "sig".to_string(),
+                    },
+                    Block::Text("Looking.".to_string()),
+                    Block::ToolUse(
+                        ToolCall::builder()
+                            .id("toolu_1")
+                            .name("web_search")
+                            .input(json!({"query": "q"}))
+                            .build(),
+                    ),
+                ])
                 .build(),
             Message::builder()
                 .role(Role::User)
-                .tool_results(vec![ToolResult::builder()
-                    .id("toolu_1")
-                    .content("Results.")
-                    .build()])
+                .blocks(vec![Block::ToolResult(
+                    ToolResult::builder()
+                        .id("toolu_1")
+                        .content("Results.")
+                        .build(),
+                )])
                 .build(),
         ];
         let options = ChatOptions::builder()
@@ -534,10 +540,7 @@ mod tests {
                 .build()
         };
         let options = ChatOptions::builder()
-            .messages(vec![Message::builder()
-                .role(Role::User)
-                .content("hi")
-                .build()])
+            .messages(vec![said(Role::User, "hi")])
             .tools(vec![tool("read-file", false), tool("kill-pane", true)])
             .build();
 
@@ -568,12 +571,14 @@ mod tests {
         });
         let message: Message = Message::builder()
             .role(Role::Assistant)
-            .server_tool_uses(vec![ServerToolUse::builder()
-                .id("srvtoolu_1")
-                .name("tool_search_tool_regex")
-                .input(json!({"pattern": "pane"}))
-                .result(result.clone())
-                .build()])
+            .blocks(vec![Block::ServerToolUse(
+                ServerToolUse::builder()
+                    .id("srvtoolu_1")
+                    .name("tool_search_tool_regex")
+                    .input(json!({"pattern": "pane"}))
+                    .result(result.clone())
+                    .build(),
+            )])
             .build();
 
         assert_eq!(

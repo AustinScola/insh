@@ -74,6 +74,7 @@ impl Scheduler {
         return matches!(
             params,
             RequestParams::Edit(_)
+                | RequestParams::EditPrompt(_)
                 | RequestParams::EditorKey(_)
                 | RequestParams::PasteEditor(_)
                 | RequestParams::ResizeEditor(_)

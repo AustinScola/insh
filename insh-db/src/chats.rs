@@ -74,6 +74,8 @@ pub struct Message {
     pub role: String,
     /// What the message says.
     pub content: String,
+    /// When the message was sent.
+    pub created: DateTime<Utc>,
 }
 
 /// A message which a search found, along with the chat it is in.
@@ -300,11 +302,12 @@ pub fn messages(
 ) -> Result<Vec<Message>, Box<dyn Error + Send + Sync>> {
     let mut connection = db_conn_pool.get()?;
 
-    let rows: Vec<(i64, String, String)> = chat_messages::table
+    let rows: Vec<(i64, String, String, DateTime<Utc>)> = chat_messages::table
         .select((
             chat_messages::id,
             chat_messages::role,
             chat_messages::content,
+            chat_messages::created,
         ))
         .filter(chat_messages::chat_id.eq(chat_id))
         .order(chat_messages::id.asc())
@@ -312,7 +315,12 @@ pub fn messages(
 
     return Ok(rows
         .into_iter()
-        .map(|(id, role, content)| Message { id, role, content })
+        .map(|(id, role, content, created)| Message {
+            id,
+            role,
+            content,
+            created,
+        })
         .collect());
 }
 

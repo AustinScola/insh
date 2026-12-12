@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use crate::schema::{
-    chat_rounds, chat_server_tool_uses, chat_thoughts, chat_tool_calls, chat_turns,
+    chat_rounds, chat_server_tool_uses, chat_texts, chat_thoughts, chat_tool_calls, chat_turns,
 };
 use crate::DbConnPool;
 
@@ -26,9 +26,6 @@ pub struct Turn {
 /// One request to the inference engine, and what came of it.
 #[derive(Debug, Clone, PartialEq, TypedBuilder)]
 pub struct Round {
-    /// The text the engine wrote.
-    #[builder(setter(into))]
-    pub content: String,
     /// How many tokens of what was sent were read without the cache.
     #[builder(default)]
     pub input_tokens: Option<i64>,
@@ -46,20 +43,19 @@ pub struct Round {
     pub thinking_tokens: Option<i64>,
     /// How many milliseconds it took.
     pub duration_ms: i64,
-    /// What the engine thought before it wrote.
+    /// What the engine replied, in the blocks it sent and the order it sent them.
     #[builder(default)]
-    pub thoughts: Vec<Thought>,
-    /// The tools the engine used itself.
-    #[builder(default)]
-    pub server_tool_uses: Vec<ServerToolUse>,
-    /// The tools the engine asked to use.
-    #[builder(default)]
-    pub tool_calls: Vec<ToolCall>,
+    pub blocks: Vec<Block>,
 }
 
-/// What the inference engine thought.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Thought {
+/// A block of what the inference engine replied.
+///
+/// A reply is sent back to the engine in the blocks it came in, which it checks what it thought
+/// against, so the order of them is kept along with the blocks themselves.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    /// Text.
+    Text(String),
     /// Thinking which can be read.
     Thinking {
         /// What was thought.
@@ -72,6 +68,10 @@ pub enum Thought {
         /// The encrypted thinking.
         data: String,
     },
+    /// A tool the engine asked to use, along with what came of it once it has been used.
+    ToolUse(ToolCall),
+    /// A tool the engine used itself, along with what came of it.
+    ServerToolUse(ServerToolUse),
 }
 
 /// A tool the inference engine used itself, along with what came of it.
@@ -143,12 +143,11 @@ pub struct Usage {
     pub duration_ms: i64,
 }
 
-/// A row of a round: which round it is, the text, how many tokens of what was sent were read
-/// without the cache, written to it, and read from it, how many tokens were written, how many of
-/// them were thinking, and how long it took.
+/// A row of a round: which round it is, how many tokens of what was sent were read without the
+/// cache, written to it, and read from it, how many tokens were written, how many of them were
+/// thinking, and how long it took.
 type RoundRow = (
     i64,
-    String,
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -156,6 +155,9 @@ type RoundRow = (
     Option<i64>,
     i64,
 );
+
+/// A row of text: which round it is in, where in the round it is, and the text.
+type TextRow = (i64, i32, String);
 
 /// A row of the size of a round: how many tokens of what was sent were read without the cache,
 /// written to it, and read from it, and how many tokens were written.
@@ -166,19 +168,20 @@ type ContextRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 /// written, how many of them were thinking, and how long they took.
 type UsageRow = (String, i64, i64, i64, i64, i64, i64);
 
-/// A row of a thought: which round it is in, what was thought, what it is checked against, and
-/// what was encrypted.
-type ThoughtRow = (i64, Option<String>, Option<String>, Option<String>);
+/// A row of a thought: which round it is in, where in the round it is, what was thought, what it
+/// is checked against, and what was encrypted.
+type ThoughtRow = (i64, i32, Option<String>, Option<String>, Option<String>);
 
-/// A row of a tool the engine used itself: which round it is in, what the engine calls it, the
-/// name of the tool, what it was given, and what came of it.
-type ServerToolUseRow = (i64, String, String, Value, Value);
+/// A row of a tool the engine used itself: which round it is in, where in the round it is, what
+/// the engine calls it, the name of the tool, what it was given, and what came of it.
+type ServerToolUseRow = (i64, i32, String, String, Value, Value);
 
-/// A row of a tool call: which round it is in, what the engine calls it, the name of the tool,
-/// what it was given, why that could not be used, what came of it, whether it failed, and how
-/// long it took.
+/// A row of a tool call: which round it is in, where in the round it is, what the engine calls it,
+/// the name of the tool, what it was given, why that could not be used, what came of it, whether
+/// it failed, and how long it took.
 type ToolCallRow = (
     i64,
+    i32,
     String,
     String,
     Value,
@@ -242,7 +245,6 @@ pub fn add_round(
         let id: i64 = diesel::insert_into(chat_rounds::table)
             .values((
                 chat_rounds::turn_id.eq(turn_id),
-                chat_rounds::content.eq(&round.content),
                 chat_rounds::input_tokens.eq(round.input_tokens),
                 chat_rounds::cache_write_tokens.eq(round.cache_write_tokens),
                 chat_rounds::cache_read_tokens.eq(round.cache_read_tokens),
@@ -253,46 +255,65 @@ pub fn add_round(
             .returning(chat_rounds::id)
             .get_result(connection)?;
 
-        for thought in &round.thoughts {
-            let (thinking, signature, redacted): (Option<String>, Option<String>, Option<String>) =
-                match thought {
-                    Thought::Thinking { text, signature } => {
-                        (Some(text.clone()), Some(signature.clone()), None)
-                    }
-                    Thought::Redacted { data } => (None, None, Some(data.clone())),
-                };
-            diesel::insert_into(chat_thoughts::table)
-                .values((
-                    chat_thoughts::round_id.eq(id),
-                    chat_thoughts::thinking.eq(thinking),
-                    chat_thoughts::signature.eq(signature),
-                    chat_thoughts::redacted.eq(redacted),
-                ))
-                .execute(connection)?;
-        }
-
-        for used in &round.server_tool_uses {
-            diesel::insert_into(chat_server_tool_uses::table)
-                .values((
-                    chat_server_tool_uses::round_id.eq(id),
-                    chat_server_tool_uses::call_id.eq(&used.call_id),
-                    chat_server_tool_uses::name.eq(&used.name),
-                    chat_server_tool_uses::input.eq(&used.input),
-                    chat_server_tool_uses::result.eq(&used.result),
-                ))
-                .execute(connection)?;
-        }
-
-        for call in &round.tool_calls {
-            diesel::insert_into(chat_tool_calls::table)
-                .values((
-                    chat_tool_calls::round_id.eq(id),
-                    chat_tool_calls::call_id.eq(&call.call_id),
-                    chat_tool_calls::name.eq(&call.name),
-                    chat_tool_calls::input.eq(&call.input),
-                    chat_tool_calls::malformed.eq(&call.malformed),
-                ))
-                .execute(connection)?;
+        for (position, block) in round.blocks.iter().enumerate() {
+            let position: i32 = position as i32;
+            match block {
+                Block::Text(text) => {
+                    diesel::insert_into(chat_texts::table)
+                        .values((
+                            chat_texts::round_id.eq(id),
+                            chat_texts::position.eq(position),
+                            chat_texts::text.eq(text),
+                        ))
+                        .execute(connection)?;
+                }
+                Block::Thinking { text, signature } => {
+                    diesel::insert_into(chat_thoughts::table)
+                        .values((
+                            chat_thoughts::round_id.eq(id),
+                            chat_thoughts::position.eq(position),
+                            chat_thoughts::thinking.eq(Some(text)),
+                            chat_thoughts::signature.eq(Some(signature)),
+                            chat_thoughts::redacted.eq(None::<String>),
+                        ))
+                        .execute(connection)?;
+                }
+                Block::Redacted { data } => {
+                    diesel::insert_into(chat_thoughts::table)
+                        .values((
+                            chat_thoughts::round_id.eq(id),
+                            chat_thoughts::position.eq(position),
+                            chat_thoughts::thinking.eq(None::<String>),
+                            chat_thoughts::signature.eq(None::<String>),
+                            chat_thoughts::redacted.eq(Some(data)),
+                        ))
+                        .execute(connection)?;
+                }
+                Block::ToolUse(call) => {
+                    diesel::insert_into(chat_tool_calls::table)
+                        .values((
+                            chat_tool_calls::round_id.eq(id),
+                            chat_tool_calls::position.eq(position),
+                            chat_tool_calls::call_id.eq(&call.call_id),
+                            chat_tool_calls::name.eq(&call.name),
+                            chat_tool_calls::input.eq(&call.input),
+                            chat_tool_calls::malformed.eq(&call.malformed),
+                        ))
+                        .execute(connection)?;
+                }
+                Block::ServerToolUse(used) => {
+                    diesel::insert_into(chat_server_tool_uses::table)
+                        .values((
+                            chat_server_tool_uses::round_id.eq(id),
+                            chat_server_tool_uses::position.eq(position),
+                            chat_server_tool_uses::call_id.eq(&used.call_id),
+                            chat_server_tool_uses::name.eq(&used.name),
+                            chat_server_tool_uses::input.eq(&used.input),
+                            chat_server_tool_uses::result.eq(&used.result),
+                        ))
+                        .execute(connection)?;
+                }
+            }
         }
 
         return Ok::<i64, DieselError>(id);
@@ -347,7 +368,6 @@ pub fn of_chat(
         let rounds: Vec<RoundRow> = chat_rounds::table
             .select((
                 chat_rounds::id,
-                chat_rounds::content,
                 chat_rounds::input_tokens,
                 chat_rounds::cache_write_tokens,
                 chat_rounds::cache_read_tokens,
@@ -360,9 +380,15 @@ pub fn of_chat(
             .load(&mut connection)?;
         let ids: Vec<i64> = rounds.iter().map(|round| round.0).collect();
 
+        let texts: Vec<TextRow> = chat_texts::table
+            .select((chat_texts::round_id, chat_texts::position, chat_texts::text))
+            .filter(chat_texts::round_id.eq_any(&ids))
+            .order(chat_texts::id.asc())
+            .load(&mut connection)?;
         let thoughts: Vec<ThoughtRow> = chat_thoughts::table
             .select((
                 chat_thoughts::round_id,
+                chat_thoughts::position,
                 chat_thoughts::thinking,
                 chat_thoughts::signature,
                 chat_thoughts::redacted,
@@ -373,6 +399,7 @@ pub fn of_chat(
         let server_tool_uses: Vec<ServerToolUseRow> = chat_server_tool_uses::table
             .select((
                 chat_server_tool_uses::round_id,
+                chat_server_tool_uses::position,
                 chat_server_tool_uses::call_id,
                 chat_server_tool_uses::name,
                 chat_server_tool_uses::input,
@@ -384,6 +411,7 @@ pub fn of_chat(
         let calls: Vec<ToolCallRow> = chat_tool_calls::table
             .select((
                 chat_tool_calls::round_id,
+                chat_tool_calls::position,
                 chat_tool_calls::call_id,
                 chat_tool_calls::name,
                 chat_tool_calls::input,
@@ -396,12 +424,74 @@ pub fn of_chat(
             .order(chat_tool_calls::id.asc())
             .load(&mut connection)?;
 
+        // The blocks of a round are each kept with the rest of their kind, and put back in the
+        // order the engine sent them by where it said each of them was.
+        let blocks = |round: i64| -> Vec<Block> {
+            let mut blocks: Vec<(i32, Block)> = Vec::new();
+
+            for (_, position, text) in texts.iter().filter(|text| text.0 == round) {
+                blocks.push((*position, Block::Text(text.clone())));
+            }
+            for (_, position, thinking, signature, redacted) in
+                thoughts.iter().filter(|thought| thought.0 == round)
+            {
+                let block: Block = match redacted {
+                    Some(data) => Block::Redacted { data: data.clone() },
+                    None => Block::Thinking {
+                        text: thinking.clone().unwrap_or_default(),
+                        signature: signature.clone().unwrap_or_default(),
+                    },
+                };
+                blocks.push((*position, block));
+            }
+            for (_, position, call_id, name, input, result) in
+                server_tool_uses.iter().filter(|used| used.0 == round)
+            {
+                blocks.push((
+                    *position,
+                    Block::ServerToolUse(
+                        ServerToolUse::builder()
+                            .call_id(call_id.clone())
+                            .name(name.clone())
+                            .input(input.clone())
+                            .result(result.clone())
+                            .build(),
+                    ),
+                ));
+            }
+            for (_, position, call_id, name, input, malformed, result, is_error, duration_ms) in
+                calls.iter().filter(|call| call.0 == round)
+            {
+                blocks.push((
+                    *position,
+                    Block::ToolUse(
+                        ToolCall::builder()
+                            .call_id(call_id.clone())
+                            .name(name.clone())
+                            .input(input.clone())
+                            .malformed(malformed.clone())
+                            .result(result.as_ref().map(|content| {
+                                ToolResult::builder()
+                                    .call_id(call_id.clone())
+                                    .content(content.clone())
+                                    .is_error(is_error.unwrap_or(false))
+                                    .duration_ms(duration_ms.unwrap_or(0))
+                                    .build()
+                            }))
+                            .build(),
+                    ),
+                ));
+            }
+
+            blocks.sort_by_key(|(position, _)| *position);
+            return blocks.into_iter().map(|(_, block)| block).collect();
+        };
+
         let rounds: Vec<Round> = rounds
             .into_iter()
             .map(
                 |(
                     id,
-                    content,
                     input_tokens,
                     cache_write_tokens,
                     cache_read_tokens,
@@ -409,71 +499,14 @@ pub fn of_chat(
                     thinking_tokens,
                     duration_ms,
                 )| {
-                    let thoughts: Vec<Thought> = thoughts
-                        .iter()
-                        .filter(|thought| thought.0 == id)
-                        .map(|(_, thinking, signature, redacted)| match redacted {
-                            Some(data) => Thought::Redacted { data: data.clone() },
-                            None => Thought::Thinking {
-                                text: thinking.clone().unwrap_or_default(),
-                                signature: signature.clone().unwrap_or_default(),
-                            },
-                        })
-                        .collect();
-                    let server_tool_uses: Vec<ServerToolUse> = server_tool_uses
-                        .iter()
-                        .filter(|used| used.0 == id)
-                        .map(|(_, call_id, name, input, result)| {
-                            ServerToolUse::builder()
-                                .call_id(call_id.clone())
-                                .name(name.clone())
-                                .input(input.clone())
-                                .result(result.clone())
-                                .build()
-                        })
-                        .collect();
-                    let tool_calls: Vec<ToolCall> = calls
-                        .iter()
-                        .filter(|call| call.0 == id)
-                        .map(
-                            |(
-                                _,
-                                call_id,
-                                name,
-                                input,
-                                malformed,
-                                result,
-                                is_error,
-                                duration_ms,
-                            )| {
-                                ToolCall::builder()
-                                    .call_id(call_id.clone())
-                                    .name(name.clone())
-                                    .input(input.clone())
-                                    .malformed(malformed.clone())
-                                    .result(result.as_ref().map(|content| {
-                                        ToolResult::builder()
-                                            .call_id(call_id.clone())
-                                            .content(content.clone())
-                                            .is_error(is_error.unwrap_or(false))
-                                            .duration_ms(duration_ms.unwrap_or(0))
-                                            .build()
-                                    }))
-                                    .build()
-                            },
-                        )
-                        .collect();
                     Round::builder()
-                        .content(content)
                         .input_tokens(input_tokens)
                         .cache_write_tokens(cache_write_tokens)
                         .cache_read_tokens(cache_read_tokens)
                         .tokens(tokens)
                         .thinking_tokens(thinking_tokens)
                         .duration_ms(duration_ms)
-                        .thoughts(thoughts)
-                        .server_tool_uses(server_tool_uses)
-                        .tool_calls(tool_calls)
+                        .blocks(blocks(id))
                         .build()
                 },
             )

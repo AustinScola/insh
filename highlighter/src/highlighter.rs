@@ -112,11 +112,24 @@ mod tests {
     #[test_case(Language::Sql, "SELECT 1;"; "sql")]
     #[test_case(Language::Toml, "a = 1"; "toml")]
     #[test_case(Language::Yaml, "a: 1"; "yaml")]
+    #[test_case(Language::Markdown, "# Hi\n\n- a\n\n```rs\nfn\n```"; "markdown")]
+    #[test_case(Language::Dockerfile, "FROM rust:1\nRUN cargo build"; "dockerfile")]
     fn test_every_language_keeps_the_code_it_was_given(language: Language, code: &str) {
         let spans: Vec<Vec<Span>> = Highlighter::new().highlight(code, language);
 
         // Whatever it makes of the code, none of it may go missing.
         assert_eq!(text(&spans), code);
+    }
+
+    #[test_case(Language::Markdown, "# Hi\n\n> - [x] a\n\n```rs\nfn\n```\n\n| a |\n|---|\n| b |", &[Kind::Keyword, Kind::Punctuation, Kind::Attribute, Kind::String]; "markdown")]
+    #[test_case(Language::Dockerfile, "# hi\nFROM rust:1 AS build\nENV A=\"b\"\nEXPOSE 80", &[Kind::Comment, Kind::Keyword, Kind::String, Kind::Number, Kind::Variable]; "dockerfile")]
+    fn test_a_language_is_taken_apart(language: Language, code: &str, kinds: &[Kind]) {
+        let spans: Vec<Vec<Span>> = Highlighter::new().highlight(code, language);
+
+        assert_eq!(text(&spans), code);
+        for kind in kinds {
+            assert!(has(&spans, *kind), "no {:?} was found", kind);
+        }
     }
 
     #[test]
@@ -185,6 +198,7 @@ mod tests {
     #[test_case(".rs", Some(Language::Rust); "an extension with a dot")]
     #[test_case("PY", Some(Language::Python); "an extension in capitals")]
     #[test_case("xyz", None; "an extension which is not known")]
+    #[test_case("md", Some(Language::Markdown); "markdown")]
     fn test_the_language_of_a_file(extension: &str, expected: Option<Language>) {
         assert_eq!(Language::of_extension(extension), expected);
     }
@@ -193,7 +207,21 @@ mod tests {
     #[test_case("sh", Some(Language::Bash); "a short name")]
     #[test_case("Shell", Some(Language::Bash); "a name in capitals")]
     #[test_case("brainfuck", None; "a name which is not known")]
+    #[test_case("Dockerfile", Some(Language::Dockerfile); "dockerfile")]
+    #[test_case("markdown", Some(Language::Markdown); "markdown")]
     fn test_the_language_of_a_code_block(name: &str, expected: Option<Language>) {
         assert_eq!(Language::of_name(name), expected);
+    }
+
+    #[test_case("/a/Dockerfile", Some(Language::Dockerfile); "a dockerfile")]
+    #[test_case("dockerfile", Some(Language::Dockerfile); "a dockerfile in lowercase")]
+    #[test_case("Dockerfile.dev", Some(Language::Dockerfile); "a dockerfile with an extension")]
+    #[test_case("Containerfile", Some(Language::Dockerfile); "a containerfile")]
+    #[test_case("app.dockerfile", Some(Language::Dockerfile); "a dockerfile extension")]
+    #[test_case("README.md", Some(Language::Markdown); "a markdown file")]
+    #[test_case("main.rs", Some(Language::Rust); "an extension")]
+    #[test_case("Makefile", None; "a name which is not known")]
+    fn test_the_language_of_a_path(path: &str, expected: Option<Language>) {
+        assert_eq!(Language::of_path(std::path::Path::new(path)), expected);
     }
 }

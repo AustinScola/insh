@@ -12,7 +12,12 @@ use serde_json::Value;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Delta {
     /// Text to append to the reply.
-    Text(String),
+    Text {
+        /// Which block of the reply the text is in, when the engine says.
+        index: Option<usize>,
+        /// The text.
+        text: String,
+    },
     /// Text to append to what the engine is thinking.
     Thinking {
         /// Which block of the reply the thinking is in, if it is kept to be sent back.

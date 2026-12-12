@@ -56,14 +56,17 @@ mod chat {
         Input, InputEffect, InputEvent, InputProps, Transcript, TranscriptEffect, TranscriptEvent,
     };
     use super::{Action, Effect, Props, State};
-    use crate::components::common::{Footer, FooterProps, Hover, PaneContentsEvent as Event};
+    use crate::color::Color;
+    use crate::components::common::{
+        Footer, FooterInfo, FooterProps, Hover, PaneContentsEvent as Event,
+    };
     use crate::stateful::Stateful;
 
     use insh_api::{
         AiStatusRequestParams, ChatRequestParams, ChatRole, GetChatRequestParams, Request,
         RequestParams, Response, ResponseParams,
     };
-    use rend::{Fabric, Location, Size};
+    use rend::{Fabric, Location, Size, Yarn};
     use term::{Key, KeyEvent, KeyMods, TermEvent};
     use til::Component;
 
@@ -89,9 +92,13 @@ mod chat {
     impl Component<Props, Event, Effect> for Chat {
         fn new(props: Props) -> Self {
             let size: Size = props.size;
-            // A chat which was started with a prompt has it typed in already, so that the
-            // carriage return which insh starts with says it.
-            let input = Input::new(InputProps::builder().value(props.prompt.clone()).build());
+            // NOTE: A chat which was started with a prompt it is not to say straight away has it
+            // typed in already.
+            let text: String = match props.send {
+                true => String::new(),
+                false => props.prompt.clone().unwrap_or_default(),
+            };
+            let input = Input::new(InputProps::builder().text(text).build());
 
             let mut transcript = Transcript::new(());
             // How far back the reading can go depends on how much of it fits, which only the size
@@ -146,9 +153,32 @@ mod chat {
 
             let input: Range<usize> = self.input_rows(size);
 
-            let mut fabric: Fabric = self.transcript.render(Size::new(input.start, size.columns));
+            let transcript: Size = Self::transcript_size(size, self.input.rows(size.columns));
+            let mut fabric: Fabric = self.transcript.render(transcript);
+            // NOTE: A line keeps what is being typed apart from what has been said.
+            if input.start > transcript.rows {
+                let mut line: Yarn = Yarn::from("-".repeat(size.columns));
+                line.color(Color::Border.into());
+                fabric = fabric.quilt_bottom(Fabric::from(vec![line]));
+            }
             fabric = fabric.quilt_bottom(self.input.render(Size::new(input.len(), size.columns)));
             fabric.quilt_bottom(self.footer(Size::new(1, size.columns)))
+        }
+    }
+
+    /// What the footer of the chat says, which is what the chat has come to.
+    struct FooterShown<'a> {
+        /// The state of the chat.
+        state: &'a State,
+    }
+
+    impl FooterInfo for FooterShown<'_> {
+        fn in_progress(&self) -> bool {
+            self.state.in_progress()
+        }
+
+        fn position(&self) -> String {
+            self.state.position()
         }
     }
 
@@ -162,7 +192,7 @@ mod chat {
             }
 
             let input: Range<usize> = self.input_rows(size);
-            let end: Location = self.input.end(Size::new(input.len(), size.columns));
+            let end: Location = self.input.end(Size::new(input.len(), size.columns))?;
 
             Some(
                 Location::builder()
@@ -174,42 +204,63 @@ mod chat {
 
         /// Return how the row is shown as being under the mouse when it is.
         ///
-        /// Only the box which what to say is typed into is, and only in a pane which what is typed
-        /// does not go to, since pressing on it is what makes it the one it goes to. What has been
-        /// said does nothing when it is pressed on.
-        pub fn hovers(&self, row: usize) -> Option<Hover> {
+        /// No row is, not even the box which what to say is typed into, since it is a box to type
+        /// into rather than something to press.
+        pub fn hovers(&self, _row: usize) -> Option<Hover> {
+            None
+        }
+
+        /// Return which row the line between what has been said and what is being typed is on,
+        /// which is none when there is no room for one.
+        pub fn divider_row(&self) -> Option<usize> {
             let size: Size = self.state.size();
-            if !self.input.pane_unfocused()
-                || self.state.configured() == Some(false)
-                || size.rows <= 1
-            {
+            if self.state.configured() == Some(false) || size.rows <= 1 || size.columns == 0 {
                 return None;
             }
 
-            self.input_rows(size).contains(&row).then_some(Hover::Row)
+            let input: Range<usize> = self.input_rows(size);
+            let transcript: Size = Self::transcript_size(size, self.input.rows(size.columns));
+            (input.start > transcript.rows).then_some(transcript.rows)
         }
 
         /// Return which rows the box which what to say is typed into takes in a chat of a size.
         ///
         /// What has been said takes the rows above it and the footer takes the one below it.
         fn input_rows(&self, size: Size) -> Range<usize> {
-            let transcript_size: Size = Self::transcript_size(size, self.input.rows(size.columns));
-            transcript_size.rows..size.rows.saturating_sub(1)
+            let footer: usize = size.rows.saturating_sub(1);
+            let rows: usize = Self::input_height(size, self.input.rows(size.columns));
+            footer - rows..footer
+        }
+
+        /// Return how many rows the box which what to say is typed into gets in a chat of a size,
+        /// when what is typed in it needs the given number.
+        fn input_height(size: Size, input_rows: usize) -> usize {
+            if size.rows <= 1 {
+                return 0;
+            }
+
+            let body_rows: usize = size.rows - 1;
+            let most: usize = (body_rows / MAX_INPUT_SHARE).max(1);
+            input_rows.clamp(1, most.min(body_rows))
         }
 
         /// Return how much room what has been said gets, out of the whole of the chat.
         ///
-        /// This is everything the footer and the box which what to say is typed into do not take.
+        /// This is everything the footer, the box which what to say is typed into, and the line
+        /// between it and what has been said do not take. The line is left out when there is not
+        /// room for both it and something above it.
         fn transcript_size(size: Size, input_rows: usize) -> Size {
             if size.rows <= 1 {
                 return Size::new(0, size.columns);
             }
 
-            let body_rows: usize = size.rows - 1;
-            let most: usize = (body_rows / MAX_INPUT_SHARE).max(1);
-            let input_rows: usize = input_rows.clamp(1, most.min(body_rows));
+            let rest: usize = size.rows - 1 - Self::input_height(size, input_rows);
+            let rows: usize = match rest >= 2 {
+                true => rest - 1,
+                false => rest,
+            };
 
-            Size::new(body_rows - input_rows, size.columns)
+            Size::new(rows, size.columns)
         }
 
         /// Return the request to make when a chat is opened.
@@ -239,25 +290,63 @@ mod chat {
             request
         }
 
-        /// Start a new chat.
-        pub fn start_new(&mut self) {
+        /// Start a new chat, and return what has to be asked of the daemon for it.
+        pub fn start_new(&mut self) -> Vec<Request> {
             self.transcript.handle(TranscriptEvent::Show {
                 messages: vec![],
                 error: None,
             });
+            self.state.perform(Action::New);
             // A new chat starts with nothing said and nothing typed, so a half written message
             // does not follow along into it.
-            self.input.handle(InputEvent::Clear);
-            self.state.perform(Action::New);
+            match self.input.handle(InputEvent::Clear) {
+                Some(InputEffect::Request(request)) => vec![request],
+                Some(InputEffect::Requests(requests)) => requests,
+                _ => Vec::new(),
+            }
+        }
+
+        /// Return the request which is done with the prompt what to say is typed in, which has to
+        /// be asked once the chat is gone.
+        pub fn close(&self) -> Option<Request> {
+            self.input.close()
         }
 
         /// Return the bar which is shown along the bottom.
         fn footer(&self, size: Size) -> Fabric {
-            let props = FooterProps::builder()
-                .name(self.name())
-                .info(&self.state)
-                .build();
+            let info = FooterShown { state: &self.state };
+            let props = FooterProps::builder().name(self.name()).info(&info).build();
             Footer::new(props).render(size)
+        }
+
+        /// Return the effect which asks the daemon for each of the requests.
+        fn ask(mut requests: Vec<Request>) -> Option<Effect> {
+            match requests.len() {
+                0 => None,
+                1 => requests.pop().map(Effect::Request),
+                _ => Some(Effect::Requests(requests)),
+            }
+        }
+
+        /// Say the message, and return the request for the reply.
+        fn say(&mut self, message: String) -> Request {
+            let request = Request::builder()
+                .params(RequestParams::Chat(
+                    ChatRequestParams::builder()
+                        .chat_id(self.state.chat_id())
+                        .dir(self.state.dir().to_path_buf())
+                        .message(message.clone())
+                        .pane(self.state.pane())
+                        .build(),
+                ))
+                .build();
+            let uuid = *request.uuid();
+
+            self.transcript.handle(TranscriptEvent::Said { message });
+            self.transcript.handle(TranscriptEvent::Expect { uuid });
+            self.state.perform(Action::Sent { uuid });
+
+            request
         }
 
         /// Handle something which was typed.
@@ -273,8 +362,8 @@ mod chat {
                 match character {
                     'h' => return Some(Effect::OpenHistory),
                     'n' => {
-                        self.start_new();
-                        return None;
+                        let requests: Vec<Request> = self.start_new();
+                        return Self::ask(requests);
                     }
                     // Reading back through what was said does not take the cursor out of the box
                     // which what to say is typed into, so anything else typed goes straight there
@@ -306,27 +395,10 @@ mod chat {
         /// Handle what the box which what to say is typed into wants.
         fn handle_input_effect(&mut self, effect: Option<InputEffect>) -> Option<Effect> {
             match effect {
-                Some(InputEffect::Send { message }) => {
-                    let request = Request::builder()
-                        .params(RequestParams::Chat(
-                            ChatRequestParams::builder()
-                                .chat_id(self.state.chat_id())
-                                .dir(self.state.dir().to_path_buf())
-                                .message(message.clone())
-                                .pane(self.state.pane())
-                                .build(),
-                        ))
-                        .build();
-                    let uuid = *request.uuid();
-
-                    self.transcript.handle(TranscriptEvent::Said { message });
-                    self.transcript.handle(TranscriptEvent::Expect { uuid });
-                    self.state.perform(Action::Sent { uuid });
-
-                    Some(Effect::Request(request))
-                }
+                Some(InputEffect::Send { message }) => Some(Effect::Request(self.say(message))),
+                Some(InputEffect::Request(request)) => Some(Effect::Request(request)),
+                Some(InputEffect::Requests(requests)) => Some(Effect::Requests(requests)),
                 Some(InputEffect::Unfocus) => Some(Effect::Quit),
-                Some(InputEffect::Bell) => Some(Effect::Bell),
                 None => None,
             }
         }
@@ -336,22 +408,38 @@ mod chat {
             let uuid = *response.uuid();
             let last: bool = response.last();
 
+            // NOTE: What is said about the prompt what to say is typed in is the input's.
+            if matches!(
+                response.params(),
+                ResponseParams::EditorView(_)
+                    | ResponseParams::EditorSent(_)
+                    | ResponseParams::EditorClipboard(_)
+                    | ResponseParams::EditorClosed(_)
+            ) {
+                let effect = self.input.handle(InputEvent::Response(response));
+                return self.handle_input_effect(effect);
+            }
+
             match response.params() {
                 ResponseParams::AiStatus(params) => {
                     self.state.perform(Action::Configured {
                         configured: params.configured(),
                     });
-                    // NOTE: A chat which was opened to say something says it as soon as there is
-                    // something to say it to, the same as pressing enter.
-                    if !(params.configured() && self.state.take_send()) {
+                    // NOTE: There is only somewhere to type what to say once it is known that
+                    // there is something to say it to.
+                    if !params.configured() {
                         return None;
                     }
-                    let enter = TermEvent::KeyEvent(KeyEvent {
-                        key: Key::CarriageReturn,
-                        mods: KeyMods::NONE,
-                    });
-                    let effect = self.input.handle(InputEvent::TermEvent(enter));
-                    self.handle_input_effect(effect)
+                    let mut requests: Vec<Request> = Vec::new();
+                    if let Some(InputEffect::Request(open)) = self.input.handle(InputEvent::Open) {
+                        requests.push(open);
+                    }
+                    // NOTE: A chat which was opened to say something says it as soon as there is
+                    // something to say it to.
+                    if let Some(prompt) = self.state.take_send() {
+                        requests.push(self.say(prompt));
+                    }
+                    Self::ask(requests)
                 }
                 // The next thing said starts a new chat rather than going to one which is not
                 // there any more. What is being typed is left alone, since it is not part of
@@ -442,6 +530,8 @@ mod effect {
     pub enum Effect {
         /// Make a request.
         Request(Request),
+        /// Make more than one request, in the order they are in.
+        Requests(Vec<Request>),
         /// Show the past chats.
         OpenHistory,
         /// Leave the chat.
@@ -530,8 +620,8 @@ mod state {
         size: Size,
         /// The pane the chat is in.
         pane: Option<Uuid>,
-        /// Whether to say what to start with once there is an inference engine to say it to.
-        send: bool,
+        /// What to say to start with once there is an inference engine to say it to.
+        send: Option<String>,
         /// Whether there is an inference engine to talk to, once it is known.
         configured: Option<bool>,
         /// Which chat is being had, once there is one.
@@ -553,7 +643,10 @@ mod state {
                 dir: props.dir,
                 size: props.size,
                 pane: props.pane,
-                send: props.send && props.prompt.is_some(),
+                send: props
+                    .prompt
+                    .map(|prompt| prompt.trim().to_string())
+                    .filter(|prompt| props.send && !prompt.is_empty()),
                 configured: None,
                 chat_id: None,
                 opening: None,
@@ -575,9 +668,9 @@ mod state {
             self.pane
         }
 
-        /// Return whether to say what to start with, taking it as said.
-        pub fn take_send(&mut self) -> bool {
-            std::mem::take(&mut self.send)
+        /// Return what to say to start with, taking it as said.
+        pub fn take_send(&mut self) -> Option<String> {
+            self.send.take()
         }
 
         /// Return the size of the chat.
@@ -612,7 +705,7 @@ mod state {
         }
 
         /// Return how many tokens the whole chat has come to, what they cost, and how long it has
-        /// spent replying, so that it sits just before the name.
+        /// spent replying.
         fn position(&self) -> String {
             match &self.usage {
                 Some(usage) => UsageSummary::builder().usage(usage).build().footer(),
@@ -695,16 +788,22 @@ mod tests {
     use std::time::Duration;
 
     use super::{Chat, Effect, Props};
-    use crate::components::common::{Hover, PaneContentsEvent as Event};
+    use crate::components::common::PaneContentsEvent as Event;
 
     use insh_api::{
-        ChatResponseParams, ChatUsage, Request, RequestParams, Response, ResponseParams,
+        AiStatusResponseParams, ChatResponseParams, ChatUsage, EditorCursor, EditorMode,
+        EditorSentResponseParams, EditorView, EditorViewResponseParams, Position, Request,
+        RequestParams, Response, ResponseParams,
     };
     use rend::{Fabric, Size};
     use term::{Key, KeyEvent, KeyMods, TermEvent};
     use til::Component;
 
     use test_case::test_case;
+    use uuid::Uuid;
+
+    /// The cursor the daemon gives the prompt.
+    const CURSOR: Uuid = Uuid::from_u128(1);
 
     /// Return a chat which has just been opened.
     fn chat(size: Size) -> Chat {
@@ -716,13 +815,14 @@ mod tests {
         )
     }
 
-    /// Return a chat which has just been opened with something to say.
+    /// Return a chat which has just been opened to say something.
     fn chat_with_prompt(size: Size, prompt: &str) -> Chat {
         Chat::new(
             Props::builder()
                 .dir(PathBuf::from("/tmp"))
                 .size(size)
                 .prompt(Some(prompt.to_string()))
+                .send(true)
                 .build(),
         )
     }
@@ -732,20 +832,106 @@ mod tests {
         Event::TermEvent(TermEvent::KeyEvent(KeyEvent { key, mods }))
     }
 
-    /// Only the box which what to say is typed into is grayed under the mouse, and only while
-    /// another pane is the one which what is typed goes to.
+    /// Return the requests which the effect asks for.
+    fn requests(effect: Option<Effect>) -> Vec<Request> {
+        match effect {
+            Some(Effect::Request(request)) => vec![request],
+            Some(Effect::Requests(requests)) => requests,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Return the request for a prompt among the requests.
+    fn prompt_in(requests: Vec<Request>) -> Option<Request> {
+        requests
+            .into_iter()
+            .find(|request| matches!(request.params(), RequestParams::EditPrompt(_)))
+    }
+
+    /// Tell the chat that there is something to chat with, and return what it asks for.
+    fn configure(chat: &mut Chat) -> Vec<Request> {
+        requests(
+            chat.handle(Event::Response(
+                Response::builder()
+                    .uuid(Uuid::new_v4())
+                    .params(ResponseParams::AiStatus(
+                        AiStatusResponseParams::builder().configured(true).build(),
+                    ))
+                    .build(),
+            )),
+        )
+    }
+
+    /// Return a chat which has been told that there is something to chat with, along with the
+    /// request for its prompt.
+    fn configured(size: Size) -> (Chat, Request) {
+        let mut chat: Chat = chat(size);
+        let prompt: Request = prompt_in(configure(&mut chat)).expect("Expected a prompt.");
+        (chat, prompt)
+    }
+
+    /// Show the chat that the text is typed in its prompt, with the cursor in insert mode at the
+    /// end of it.
+    fn typed(chat: &mut Chat, prompt: &Request, text: &str) {
+        let lines: Vec<String> = text.split('\n').map(String::from).collect();
+        let last: usize = lines.len() - 1;
+        let at: Position = Position::new(last, lines[last].chars().count());
+        chat.handle(Event::Response(
+            Response::builder()
+                .uuid(*prompt.uuid())
+                .params(ResponseParams::EditorView(
+                    EditorViewResponseParams::builder()
+                        .view(
+                            EditorView::builder()
+                                .cursor(CURSOR)
+                                .top(0)
+                                .line_count(lines.len())
+                                .lines(lines)
+                                .cursors(vec![EditorCursor::builder()
+                                    .cursor(CURSOR)
+                                    .at(at)
+                                    .mode(EditorMode::Insert)
+                                    .build()])
+                                .build(),
+                        )
+                        .build(),
+                ))
+                .build(),
+        ));
+    }
+
+    /// Have the daemon say that what was typed in the prompt was sent, and return the request
+    /// which the chat makes for the reply, if it makes one.
+    fn say(chat: &mut Chat, prompt: &Request, text: &str) -> Option<Request> {
+        let effect: Option<Effect> = chat.handle(Event::Response(
+            Response::builder()
+                .uuid(*prompt.uuid())
+                .params(ResponseParams::EditorSent(
+                    EditorSentResponseParams::builder()
+                        .text(text.to_string())
+                        .build(),
+                ))
+                .build(),
+        ));
+        match effect {
+            Some(Effect::Request(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// No row of a chat is grayed under the mouse, not even the box which what to say is typed
+    /// into while another pane is focused.
     #[test]
-    fn test_only_the_input_is_hovered_while_unfocused() {
+    fn test_nothing_is_hovered() {
         // Ten rows are what has been said, one is the box, and one is the footer.
         let mut chat = chat(Size::new(12, 20));
         assert_eq!(chat.hovers(10), None);
 
         chat.handle(Event::SetFocus { focused: false });
 
-        assert_eq!(chat.hovers(0), None);
-        assert_eq!(chat.hovers(9), None);
-        assert_eq!(chat.hovers(10), Some(Hover::Row));
-        assert_eq!(chat.hovers(11), None);
+        for row in 0..12 {
+            assert_eq!(chat.hovers(row), None);
+        }
     }
 
     /// Whatever it is asked for, the chat has to give back a fabric of exactly that size.
@@ -764,29 +950,52 @@ mod tests {
     #[test_case(24, 0; "no columns")]
     fn test_render_fills_the_size_it_is_given(rows: usize, columns: usize) {
         let size: Size = Size::new(rows, columns);
+        let (mut chat, prompt): (Chat, Request) = configured(size);
+        typed(&mut chat, &prompt, "a\nb\nc");
 
-        let fabric: Fabric = chat(size).render(size);
+        let fabric: Fabric = chat.render(size);
 
         assert_eq!(fabric.size(), size);
+    }
+
+    /// There is only somewhere to type once it is known that there is something to talk to.
+    #[test]
+    fn test_the_prompt_is_only_asked_for_once_there_is_something_to_talk_to() {
+        let mut chat: Chat = chat(Size::new(24, 80));
+
+        let effect: Option<Effect> = chat.handle(Event::Response(
+            Response::builder()
+                .uuid(Uuid::new_v4())
+                .params(ResponseParams::AiStatus(
+                    AiStatusResponseParams::builder().configured(false).build(),
+                ))
+                .build(),
+        ));
+        assert!(effect.is_none());
+
+        assert!(prompt_in(configure(&mut chat)).is_some());
+        // NOTE: Every chat is told whenever any of them is told, and it only needs the one.
+        assert!(prompt_in(configure(&mut chat)).is_none());
     }
 
     /// Starting a new conversation leaves the chat looking like one which was just opened.
     #[test]
     fn test_a_new_conversation_puts_back_an_empty_chat() {
         let size: Size = Size::new(24, 80);
-        let mut chat: Chat = chat(size);
+        let (mut chat, prompt): (Chat, Request) = configured(size);
+        typed(&mut chat, &prompt, "");
         let empty: Fabric = chat.render(size);
 
-        chat.handle(press(Key::Char('h'), KeyMods::NONE));
-        chat.handle(press(Key::Char('i'), KeyMods::NONE));
-        chat.handle(press(Key::CarriageReturn, KeyMods::NONE));
+        say(&mut chat, &prompt, "hi");
         assert_ne!(
             chat.render(size),
             empty,
             "What was said was never shown in the first place."
         );
 
-        chat.handle(press(Key::Char('n'), KeyMods::CONTROL));
+        let asked: Vec<Request> = requests(chat.handle(press(Key::Char('n'), KeyMods::CONTROL)));
+        let prompt: Request = prompt_in(asked).expect("Expected a new prompt.");
+        typed(&mut chat, &prompt, "");
 
         assert_eq!(chat.render(size), empty);
     }
@@ -798,14 +1007,10 @@ mod tests {
     /// not there, which the database refuses, wedging the chat until a new one was started.
     #[test]
     fn test_a_reply_which_never_started_a_chat_leaves_no_chat_behind() {
-        let size: Size = Size::new(24, 80);
-        let mut chat: Chat = chat(size);
+        let (mut chat, prompt): (Chat, Request) = configured(Size::new(24, 80));
 
-        chat.handle(press(Key::Char('h'), KeyMods::NONE));
-        let request: Request = match chat.handle(press(Key::CarriageReturn, KeyMods::NONE)) {
-            Some(Effect::Request(request)) => request,
-            _ => panic!("Saying something has to ask the daemon for a reply."),
-        };
+        let request: Request =
+            say(&mut chat, &prompt, "h").expect("Saying something has to ask for a reply.");
 
         chat.handle(Event::Response(
             Response::builder()
@@ -820,71 +1025,90 @@ mod tests {
         ));
 
         // The next thing said starts a chat rather than going into one which is not there.
-        chat.handle(press(Key::Char('h'), KeyMods::NONE));
-        let next: Request = match chat.handle(press(Key::CarriageReturn, KeyMods::NONE)) {
-            Some(Effect::Request(request)) => request,
-            _ => panic!("Saying something again has to ask the daemon for a reply."),
-        };
+        let next: Request = say(&mut chat, &prompt, "h").expect("Saying it again has to ask.");
         match next.params() {
             RequestParams::Chat(params) => assert_eq!(params.chat_id(), None),
             _ => panic!("The request has to be one for a reply."),
         }
     }
 
-    /// A chat which was started with a prompt says it when insh presses enter for it.
+    /// A chat which was started to say a prompt says it once there is something to say it to,
+    /// and leaves the box empty.
     #[test]
     fn test_a_prompt_is_said_as_it_was_passed() {
-        let size: Size = Size::new(24, 80);
-        let mut chat: Chat = chat_with_prompt(size, "hi");
+        let mut chat: Chat = chat_with_prompt(Size::new(24, 80), " hi ");
 
-        let request: Request = match chat.handle(press(Key::CarriageReturn, KeyMods::NONE)) {
-            Some(Effect::Request(request)) => request,
-            _ => panic!("The prompt has to be said as soon as enter is pressed."),
-        };
+        let asked: Vec<Request> = configure(&mut chat);
 
-        match request.params() {
-            RequestParams::Chat(params) => assert_eq!(params.message(), "hi"),
-            _ => panic!("The request has to be one for a reply."),
+        match asked.iter().map(Request::params).collect::<Vec<_>>()[..] {
+            [RequestParams::EditPrompt(open), RequestParams::Chat(said)] => {
+                assert_eq!(open.text(), "");
+                assert_eq!(said.message(), "hi");
+            }
+            _ => panic!("Expected a prompt and then a reply to be asked for."),
         }
     }
 
-    /// A message which was being written is not carried into a new conversation.
+    /// A chat which was started with a prompt it is not to say has it typed in already.
     #[test]
-    fn test_a_new_conversation_throws_away_what_was_being_typed() {
-        let size: Size = Size::new(24, 80);
-        let mut chat: Chat = chat(size);
-        let empty: Fabric = chat.render(size);
-
-        chat.handle(press(Key::Char('h'), KeyMods::NONE));
-        chat.handle(press(Key::Char('i'), KeyMods::NONE));
-        assert_ne!(
-            chat.render(size),
-            empty,
-            "What was being typed was never shown in the first place."
+    fn test_a_prompt_which_is_not_said_is_typed_in_already() {
+        let mut chat: Chat = Chat::new(
+            Props::builder()
+                .dir(PathBuf::from("/tmp"))
+                .size(Size::new(24, 80))
+                .prompt(Some("hi".to_string()))
+                .build(),
         );
 
-        chat.handle(press(Key::Char('n'), KeyMods::CONTROL));
+        let asked: Vec<Request> = configure(&mut chat);
 
-        assert_eq!(chat.render(size), empty);
+        match asked.iter().map(Request::params).collect::<Vec<_>>()[..] {
+            [RequestParams::EditPrompt(open)] => assert_eq!(open.text(), "hi"),
+            _ => panic!("Expected only a prompt to be asked for."),
+        }
     }
 
-    /// Return the request which typing something and pressing enter makes, if it makes one.
-    fn say(chat: &mut Chat, typed: &str) -> Option<Request> {
-        for character in typed.chars() {
-            chat.handle(press(Key::Char(character), KeyMods::NONE));
+    /// A message which was being written is not carried into a new conversation, since the
+    /// prompt it is in is done with and a new one asked for.
+    #[test]
+    fn test_a_new_conversation_throws_away_what_was_being_typed() {
+        let (mut chat, prompt): (Chat, Request) = configured(Size::new(24, 80));
+        typed(&mut chat, &prompt, "hi");
+
+        let asked: Vec<Request> = requests(chat.handle(press(Key::Char('n'), KeyMods::CONTROL)));
+
+        match asked.iter().map(Request::params).collect::<Vec<_>>()[..] {
+            [RequestParams::CloseEditor(close), RequestParams::EditPrompt(open)] => {
+                assert_eq!(close.edit(), prompt.uuid());
+                assert_eq!(open.text(), "");
+            }
+            _ => panic!("Expected the prompt to be done with and a new one asked for."),
         }
-        match chat.handle(press(Key::CarriageReturn, KeyMods::NONE)) {
-            Some(Effect::Request(request)) => Some(request),
-            _ => None,
+        // NOTE: What the old prompt is said to look like is no longer of any interest.
+        typed(&mut chat, &prompt, "hi");
+        assert!(!chat.render(Size::new(24, 80)).text(22, 0..2).contains("hi"));
+    }
+
+    /// A key is sent to the daemon for the cursor of the prompt.
+    #[test]
+    fn test_a_key_is_sent_for_the_cursor_of_the_prompt() {
+        let (mut chat, prompt): (Chat, Request) = configured(Size::new(24, 80));
+        typed(&mut chat, &prompt, "");
+
+        let asked: Vec<Request> = requests(chat.handle(press(Key::Escape, KeyMods::NONE)));
+
+        match asked.iter().map(Request::params).collect::<Vec<_>>()[..] {
+            [RequestParams::EditorKey(params)] => assert_eq!(*params.cursor(), CURSOR),
+            _ => panic!("Expected the key to be sent."),
         }
     }
 
     /// A command is said to the daemon like anything else, since the daemon is what does it.
     #[test]
     fn test_a_command_goes_to_the_daemon() {
-        let mut chat: Chat = chat(Size::new(24, 80));
+        let (mut chat, prompt): (Chat, Request) = configured(Size::new(24, 80));
 
-        let request: Request = say(&mut chat, "/usage").expect("A command has to be sent.");
+        let request: Request = say(&mut chat, &prompt, "/usage").expect("It has to be sent.");
 
         match request.params() {
             RequestParams::Chat(params) => assert_eq!(params.message(), "/usage"),
@@ -896,8 +1120,9 @@ mod tests {
     #[test]
     fn test_the_footer_says_what_the_chat_came_to() {
         let size: Size = Size::new(24, 80);
-        let mut chat: Chat = chat(size);
-        let request: Request = say(&mut chat, "hi").expect("Saying something has to ask.");
+        let (mut chat, prompt): (Chat, Request) = configured(size);
+        typed(&mut chat, &prompt, "");
+        let request: Request = say(&mut chat, &prompt, "hi").expect("Saying it has to ask.");
 
         chat.handle(Event::Response(
             Response::builder()

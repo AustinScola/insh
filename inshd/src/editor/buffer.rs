@@ -17,14 +17,17 @@ use insh_api::{CursorOwner, EditorCursor, EditorKey, EditorMode, Position};
 
 use uuid::Uuid;
 
+/// How many spaces a tab, or indenting a line, puts in.
+const INDENT_WIDTH: usize = 4;
+
 /// A file being edited, along with every cursor in it.
 ///
 /// The file is held open for as long as it is being edited, and the text of it is kept here rather
 /// than by any client, so that every cursor in it is editing the one text. A change made at one
 /// cursor moves the others along with the text they are on.
 pub struct Buffer {
-    /// The file.
-    path: PathBuf,
+    /// The file, which is nothing for a prompt, whose text is only kept in memory.
+    path: Option<PathBuf>,
     /// The open file, which is not there until it is first written when it did not exist.
     file: Option<File>,
     /// Whether the file could be opened to be written.
@@ -45,6 +48,20 @@ pub struct Buffer {
     made: Vec<(Edit, String)>,
 }
 
+/// What is read from a file which is opened.
+struct Opened {
+    /// The open file, which is not there when it does not exist.
+    file: Option<File>,
+    /// Whether the file could be opened to be written.
+    writable: bool,
+    /// Everything which is in the file.
+    contents: String,
+    /// What is in the file without the newline it ends with.
+    body: String,
+    /// Whether the file ended with a newline, which it is written back with.
+    eol: bool,
+}
+
 /// What pressing a key asks of whatever is keeping the buffer, which is what it cannot do itself.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -58,6 +75,8 @@ pub enum Asked {
     Scroll(Scroll),
     /// Stop pressing keys for the cursor, since the one just pressed failed.
     Stop,
+    /// Send what was typed in a prompt, which has been emptied.
+    Send(String),
 }
 
 /// Which way to scroll, and by how many lines.
@@ -91,6 +110,169 @@ enum Span {
 impl Buffer {
     /// Return the file opened to be edited.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        let opened: Opened = Self::read(path)?;
+
+        return Ok(Self {
+            path: Some(path.to_path_buf()),
+            file: opened.file,
+            writable: opened.writable,
+            text: Text::from(opened.body.as_str()),
+            eol: opened.eol,
+            history: History::builder().build(),
+            highlighting: Highlighting::builder()
+                .language(Language::of_path(path))
+                .build(),
+            cursors: HashMap::new(),
+            order: Vec::new(),
+            made: Vec::new(),
+        });
+    }
+
+    /// Return a prompt with the text typed in it already, along with the cursor which types it,
+    /// which starts typing at the end of the text.
+    ///
+    /// NOTE: A prompt has no file, so nothing which reads or writes one, nor anything which is
+    /// typed in the status bar, is done in it.
+    pub fn prompt(id: Uuid, text: &str) -> Self {
+        let mut buffer: Self = Self {
+            path: None,
+            file: None,
+            writable: false,
+            text: Text::from(text),
+            eol: false,
+            history: History::builder().build(),
+            highlighting: Highlighting::builder().language(None).build(),
+            cursors: HashMap::new(),
+            order: Vec::new(),
+            made: Vec::new(),
+        };
+
+        let last: usize = buffer.text.len() - 1;
+        let mut cursor: Cursor = Cursor::builder().id(id).owner(CursorOwner::User).build();
+        cursor.enter(EditorMode::Insert);
+        cursor.go(Position::new(last, buffer.text.columns(last)));
+        buffer.cursors.insert(id, cursor);
+        buffer.order.push(id);
+        return buffer;
+    }
+
+    /// Return whether it is a prompt, whose text is only kept in memory.
+    pub fn is_prompt(&self) -> bool {
+        return self.path.is_none();
+    }
+
+    /// Open the file again and read what is in it now, given the cursor which asked for it, and
+    /// return how many bytes were read.
+    ///
+    /// NOTE: The file is opened again from its path, rather than read again from the one held open,
+    /// so that a file moved into its place since is the one picked up. Only the lines which differ
+    /// are replaced, so that every cursor outside of them stays where it is. Every change made is
+    /// thrown away, along with the history of them.
+    fn reload(&mut self, cursor: &mut Cursor) -> Result<usize, OpenError> {
+        let opened: Opened = match &self.path {
+            Some(path) => Self::read(path)?,
+            None => return Err(OpenError::NoFile),
+        };
+        let bytes: usize = opened.contents.len();
+        self.file = opened.file;
+        self.writable = opened.writable;
+        self.eol = opened.eol;
+
+        let new: Text = Text::from(opened.body.as_str());
+        let old: &[String] = self.text.lines();
+        let new: &[String] = new.lines();
+        let shortest: usize = old.len().min(new.len());
+        let prefix: usize = old
+            .iter()
+            .zip(new.iter())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix: usize = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(shortest - prefix)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let (old_end, new_end): (usize, usize) = (old.len() - suffix, new.len() - suffix);
+        let old_len: usize = old.len();
+        let lines: String = new[prefix..new_end].join("\n");
+
+        let changed: Range<usize> = prefix..old_end;
+        let before: Position = cursor.at;
+        let inside: Vec<(Uuid, Position)> = self
+            .cursors
+            .iter()
+            .filter(|(_, cursor)| changed.contains(&cursor.at.line))
+            .map(|(id, cursor)| (*id, cursor.at))
+            .collect();
+
+        let mut edits: Vec<Edit> = Vec::new();
+        // NOTE: There is always at least one line, so lines which are put in or taken out at the
+        // end take the newline before them with them rather than the one after.
+        match (old_end > prefix, new_end > prefix) {
+            (true, true) => {
+                let start: Position = Position::new(prefix, 0);
+                let end: Position = Position::new(old_end - 1, self.text.columns(old_end - 1));
+                edits.push(self.replace_raw(start, end, ""));
+                edits.push(self.replace_raw(start, start, &lines));
+            }
+            (false, true) if prefix < old_len => {
+                let at: Position = Position::new(prefix, 0);
+                edits.push(self.replace_raw(at, at, &(lines + "\n")));
+            }
+            (false, true) => {
+                let at: Position = Position::new(prefix - 1, self.text.columns(prefix - 1));
+                edits.push(self.replace_raw(at, at, &("\n".to_string() + &lines)));
+            }
+            (true, false) if old_end < old_len => {
+                edits.push(self.replace_raw(
+                    Position::new(prefix, 0),
+                    Position::new(old_end, 0),
+                    "",
+                ));
+            }
+            (true, false) => {
+                let start: Position = Position::new(prefix - 1, self.text.columns(prefix - 1));
+                let end: Position = Position::new(old_end - 1, self.text.columns(old_end - 1));
+                edits.push(self.replace_raw(start, end, ""));
+            }
+            (false, false) => {}
+        }
+        for edit in edits.iter() {
+            cursor.adjust(edit);
+        }
+        // NOTE: A cursor on the lines which were replaced would otherwise be moved to the start or
+        // the end of them, so it is put back as close to where it was as it can be instead, the
+        // way vim keeps it there.
+        if changed.contains(&before.line) {
+            cursor.at = self.text.within(before, cursor.mode);
+        }
+        for (id, at) in inside {
+            if let Some(cursor) = self.cursors.get_mut(&id) {
+                cursor.at = self.text.within(at, cursor.mode);
+            }
+        }
+
+        self.history = History::builder().build();
+        return Ok(bytes);
+    }
+
+    /// Take out what is between the two positions and put the string in where it was, without
+    /// either being kept in the history, and return the edit made.
+    ///
+    /// NOTE: Only one of them is ever made, since each is one edit.
+    fn replace_raw(&mut self, from: Position, to: Position, string: &str) -> Edit {
+        let (text, edit): (String, Edit) = match from == to {
+            true => (string.to_string(), self.text.insert(from, string)),
+            false => self.text.remove(from, to),
+        };
+        self.changed(&edit, &text);
+        return edit;
+    }
+
+    /// Open the file and read what is in it.
+    fn read(path: &Path) -> Result<Opened, OpenError> {
         let (file, writable): (Option<File>, bool) =
             match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(file) => (Some(file), true),
@@ -113,33 +295,22 @@ impl Buffer {
             }
         }
 
-        let body: &str = contents.strip_suffix('\n').unwrap_or(&contents);
+        let body: String = contents.strip_suffix('\n').unwrap_or(&contents).to_string();
         // NOTE: A new file is written ending with a newline, the way every line does.
         let eol: bool = file.is_none() || body.len() < contents.len();
 
-        return Ok(Self {
-            path: path.to_path_buf(),
+        return Ok(Opened {
             file,
             writable,
-            text: Text::from(body),
+            contents,
+            body,
             eol,
-            history: History::builder().build(),
-            highlighting: Highlighting::builder()
-                .language(
-                    path.extension()
-                        .and_then(|extension| extension.to_str())
-                        .and_then(Language::of_extension),
-                )
-                .build(),
-            cursors: HashMap::new(),
-            order: Vec::new(),
-            made: Vec::new(),
         });
     }
 
-    /// Return the file.
-    pub fn path(&self) -> &Path {
-        return &self.path;
+    /// Return the file, which is nothing for a prompt.
+    pub fn path(&self) -> Option<&Path> {
+        return self.path.as_deref();
     }
 
     /// Return the text.
@@ -250,21 +421,33 @@ impl Buffer {
         return asked;
     }
 
-    /// Put the pasted text in at the cursor, if it is typing text in.
+    /// Put the pasted text in at the cursor, if it is typing text in, or onto what has been typed
+    /// of a command or search.
     pub fn paste_in(&mut self, id: &Uuid, text: &str) {
         let mut cursor: Cursor = match self.cursors.remove(id) {
             Some(cursor) => cursor,
             None => return,
         };
 
-        if cursor.mode == EditorMode::Insert {
-            cursor.message = None;
-            // NOTE: A terminal sends a new line in pasted text as a carriage return, the same as
-            // pressing enter.
-            let text: String = text.replace("\r\n", "\n").replace('\r', "\n");
-            let edit: Edit = self.put(cursor.at, &text);
-            cursor.go(edit.end());
-            self.history.commit(*id, true);
+        match cursor.mode {
+            EditorMode::Insert => {
+                cursor.message = None;
+                // NOTE: A terminal sends a new line in pasted text as a carriage return, the same
+                // as pressing enter.
+                let text: String = text.replace("\r\n", "\n").replace('\r', "\n");
+                let edit: Edit = self.put(cursor.at, &text);
+                cursor.go(edit.end());
+                self.history.commit(*id, true);
+            }
+            // NOTE: The same as typing them, control characters such as new lines are left out of
+            // the status bar.
+            EditorMode::Command => cursor
+                .command
+                .extend(text.chars().filter(|character| !character.is_control())),
+            EditorMode::Search => cursor
+                .search
+                .extend(text.chars().filter(|character| !character.is_control())),
+            _ => {}
         }
 
         self.cursors.insert(*id, cursor);
@@ -337,6 +520,9 @@ impl Buffer {
 
     /// Write the text to the file.
     pub fn write(&mut self) -> Result<usize, WriteError> {
+        if self.path.is_none() {
+            return Err(WriteError::NoFile);
+        }
         if !self.writable {
             return Err(WriteError::ReadOnly);
         }
@@ -362,16 +548,17 @@ impl Buffer {
     /// its place, so that it is the same file which is open all the while it is edited. A file
     /// which did not exist is made, and is then the one held open.
     fn overwrite(&mut self, contents: &[u8]) -> Result<(), IOError> {
-        let file: &mut File = match &mut self.file {
-            Some(file) => file,
-            None => self.file.insert(
+        let file: &mut File = match (&mut self.file, &self.path) {
+            (Some(file), _) => file,
+            (None, Some(path)) => self.file.insert(
                 OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .open(&self.path)?,
+                    .open(path)?,
             ),
+            (None, None) => return Err(IOError::new(ErrorKind::NotFound, "there is no file")),
         };
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
@@ -403,6 +590,16 @@ impl Buffer {
         let times: usize = count.unwrap_or(1);
         if self.moves(cursor, key, count, false) {
             return None;
+        }
+
+        // NOTE: A prompt has no status bar, so nothing which is typed in one is done in it, and
+        // enter is what sends it.
+        if self.is_prompt() {
+            match key {
+                EditorKey::Enter => return self.send(cursor),
+                EditorKey::Char(':' | '/' | '?' | 'n' | 'N') => return None,
+                _ => {}
+            }
         }
 
         match key {
@@ -448,12 +645,16 @@ impl Buffer {
                 }
                 cursor.go(self.text.within(at, cursor.mode));
             }
-            EditorKey::Char(operator @ ('d' | 'y')) => {
+            EditorKey::Char(operator @ ('d' | 'y' | '>' | '<')) => {
                 cursor.operator = Some(Operator::builder().key(operator).count(count).build());
             }
             EditorKey::Char('r') => cursor.replacing = Some(times),
             EditorKey::Char(':') => cursor.enter(EditorMode::Command),
-            EditorKey::Char('/') => cursor.enter(EditorMode::Search),
+            // NOTE: The same as in vim, a slash searches down and a question mark searches up.
+            EditorKey::Char(slash @ ('/' | '?')) => {
+                cursor.enter(EditorMode::Search);
+                cursor.search_back = slash == '?';
+            }
             EditorKey::Char('n') => self.hit(cursor, true, times),
             EditorKey::Char('N') => self.hit(cursor, false, times),
             EditorKey::Char('u') => self.undo(cursor, times),
@@ -464,6 +665,26 @@ impl Buffer {
         }
 
         return None;
+    }
+
+    /// Take what was typed in the prompt out of it to be sent, leaving it empty with the cursor
+    /// typing in it again, unless nothing but whitespace was typed.
+    ///
+    /// NOTE: What was sent is not got back by undoing, so the history goes along with it.
+    fn send(&mut self, cursor: &mut Cursor) -> Option<Asked> {
+        let message: String = self.text.lines().join("\n").trim().to_string();
+        if message.is_empty() {
+            return None;
+        }
+
+        let last: usize = self.text.len() - 1;
+        let end: Position = Position::new(last, self.text.columns(last));
+        self.replace_raw(Position::default(), end, "");
+        self.history = History::builder().build();
+        cursor.enter(EditorMode::Insert);
+        cursor.go(Position::default());
+
+        return Some(Asked::Send(message));
     }
 
     /// Replace as many characters as the times from the cursor on with the character typed.
@@ -503,9 +724,7 @@ impl Buffer {
                 }
             };
             let made: Vec<Step> = self.make(&taking);
-            if let Some(step) = made.first() {
-                cursor.go(step.edit.start());
-            }
+            Self::go_to_earliest(cursor, &made);
             self.history.undid(cursor.id, made);
         }
     }
@@ -521,10 +740,18 @@ impl Buffer {
                 }
             };
             let made: Vec<Step> = self.make(&making);
-            if let Some(step) = made.first() {
-                cursor.go(step.edit.start());
-            }
+            Self::go_to_earliest(cursor, &made);
             self.history.redid(cursor.id, made);
+        }
+    }
+
+    /// Put the cursor where the earliest of the edits starts.
+    ///
+    /// NOTE: Undoing takes the edits back last first, so the first made is not always the
+    /// earliest, as with lines which were indented.
+    fn go_to_earliest(cursor: &mut Cursor, made: &[Step]) {
+        if let Some(start) = made.iter().map(|step| step.edit.start()).min() {
+            cursor.go(start);
         }
     }
 
@@ -613,6 +840,18 @@ impl Buffer {
                         to.column.saturating_add(1).min(self.text.columns(to.line)),
                     ),
                 },
+                // NOTE: The same as in vim, it takes in both ends, and the operator is dropped
+                // when there is no matching brace.
+                EditorKey::Char('%') => {
+                    if to == from {
+                        return;
+                    }
+                    let (start, end): (Position, Position) = (from.min(to), from.max(to));
+                    Span::Chars {
+                        start,
+                        end: Position::new(end.line, end.column + 1),
+                    }
+                }
                 _ => Span::Lines {
                     first: from.line.min(to.line),
                     last: from.line.max(to.line),
@@ -621,6 +860,14 @@ impl Buffer {
         };
 
         match (operator, span) {
+            // NOTE: The same as in vim, indenting takes in every line the movement is on.
+            (direction @ ('>' | '<'), span) => {
+                let (first, last): (usize, usize) = match span {
+                    Span::Chars { start, end } => (start.line, end.line),
+                    Span::Lines { first, last } => (first, last),
+                };
+                self.shift_lines(cursor, first, last, 1, direction == '>');
+            }
             ('d', Span::Chars { start, end }) => {
                 if end > start {
                     cursor.register = Some(Register::Chars(self.take(start, end)));
@@ -674,6 +921,54 @@ impl Buffer {
         };
     }
 
+    /// Indent or dedent the lines from the first to the last as many times as the times, and put
+    /// the cursor on the first non-blank of the first.
+    ///
+    /// NOTE: The same as in vim, empty lines are not indented, and a line is only dedented as far
+    /// as its indentation goes.
+    fn shift_lines(
+        &mut self,
+        cursor: &mut Cursor,
+        first: usize,
+        last: usize,
+        times: usize,
+        indent: bool,
+    ) {
+        let last: usize = last.min(self.text.len() - 1);
+        let width: usize = INDENT_WIDTH.saturating_mul(times);
+
+        for line in first..=last {
+            if indent {
+                if !self.text.lines()[line].is_empty() {
+                    self.put(Position::new(line, 0), &" ".repeat(width));
+                }
+                continue;
+            }
+
+            let mut columns: usize = 0;
+            let mut dedented: usize = 0;
+            for character in self.text.lines()[line].chars() {
+                if dedented >= width {
+                    break;
+                }
+                dedented += match character {
+                    ' ' => 1,
+                    '\t' => INDENT_WIDTH,
+                    _ => break,
+                };
+                columns += 1;
+            }
+            if columns > 0 {
+                self.take(Position::new(line, 0), Position::new(line, columns));
+            }
+        }
+
+        cursor.go(Position::new(
+            first,
+            self.text.first_non_blank(first, EditorMode::Normal),
+        ));
+    }
+
     /// Delete the lines from the first to the last into the cursor's register.
     fn delete_lines(&mut self, cursor: &mut Cursor, first: usize, last: usize) {
         let last: usize = last.min(self.text.len() - 1);
@@ -702,11 +997,18 @@ impl Buffer {
                 match command.as_str() {
                     "w" => cursor.message = Some(self.written()),
                     "q" if self.modified() => {
-                        cursor.message =
-                            Some(String::from("Failed to quit: there are unwritten changes"));
+                        cursor.message = Some(String::from(
+                            "There are unwritten changes (use ! to throw them away).",
+                        ));
                     }
                     "q" => return Some(Asked::Quit),
                     "q!" => return Some(Asked::Quit),
+                    "e" if self.modified() => {
+                        cursor.message = Some(String::from(
+                            "There are unwritten changes (use ! to throw them away).",
+                        ));
+                    }
+                    "e" | "e!" => cursor.message = Some(self.reloaded(cursor)),
                     "wq" => {
                         let message: String = self.written();
                         if self.modified() {
@@ -719,7 +1021,7 @@ impl Buffer {
                     // be left behind.
                     "vim" if self.modified() => {
                         cursor.message = Some(String::from(
-                            "Failed to open vim: there are unwritten changes",
+                            "There are unwritten changes (use ! to throw them away).",
                         ));
                     }
                     "vim" => return Some(Asked::Vim(cursor.at)),
@@ -751,6 +1053,7 @@ impl Buffer {
             // last.
             EditorKey::Enter => {
                 let search: String = std::mem::take(&mut cursor.search);
+                cursor.searched_back = cursor.search_back;
                 cursor.enter(EditorMode::Normal);
                 if !search.is_empty() {
                     cursor.searched = Some(search);
@@ -766,8 +1069,8 @@ impl Buffer {
     }
 
     /// Go to the next hit of what the cursor searched for last, or the one before it, as many
-    /// times as the times.
-    fn hit(&self, cursor: &mut Cursor, forward: bool, times: usize) {
+    /// times as the times, where the next one is the way it was searched for.
+    fn hit(&self, cursor: &mut Cursor, next: bool, times: usize) {
         let phrase: String = match &cursor.searched {
             Some(phrase) => phrase.clone(),
             None => {
@@ -775,6 +1078,7 @@ impl Buffer {
                 return;
             }
         };
+        let forward: bool = next != cursor.searched_back;
 
         let mut at: Position = cursor.at;
         let mut wrapped: bool = false;
@@ -812,7 +1116,7 @@ impl Buffer {
                 cursor.go(edit.end());
             }
             EditorKey::Tab => {
-                let edit: Edit = self.put(at, "    ");
+                let edit: Edit = self.put(at, &" ".repeat(INDENT_WIDTH));
                 cursor.go(edit.end());
             }
             EditorKey::Enter => {
@@ -899,6 +1203,11 @@ impl Buffer {
                 cursor.go(start);
             }
             EditorKey::Char('r') => cursor.replacing = Some(1),
+            EditorKey::Char(direction @ ('>' | '<')) => {
+                let (first, last): (Position, Position) = self.selected(cursor);
+                cursor.enter(EditorMode::Normal);
+                self.shift_lines(cursor, first.line, last.line, times, direction == '>');
+            }
             EditorKey::Char('p') => {
                 self.replace_selection(cursor);
                 cursor.enter(EditorMode::Normal);
@@ -980,6 +1289,10 @@ impl Buffer {
                 let to: Position = self.text.word_end(at, times, word == 'E');
                 cursor.go(self.text.within(to, cursor.mode));
             }
+            EditorKey::Char('%') => match self.text.matching_brace(at) {
+                Some(to) => cursor.go(to),
+                None => cursor.message = Some(String::from("No matching brace.")),
+            },
             _ => return false,
         }
 
@@ -1021,6 +1334,14 @@ impl Buffer {
     fn written(&mut self) -> String {
         return match self.write() {
             Ok(bytes) => format!("Wrote file ({})", Bytes(bytes)),
+            Err(error) => error.to_string(),
+        };
+    }
+
+    /// Open the file again, and return what to tell the cursor which asked for it.
+    fn reloaded(&mut self, cursor: &mut Cursor) -> String {
+        return match self.reload(cursor) {
+            Ok(bytes) => format!("Reloaded file ({})", Bytes(bytes)),
             Err(error) => error.to_string(),
         };
     }
@@ -1274,11 +1595,14 @@ mod open_error {
         Open(IOError),
         /// An error reading the file.
         Read(IOError),
+        /// There is no file, since the text is only kept in memory.
+        NoFile,
     }
 
     impl Display for OpenError {
         fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
             match self {
+                Self::NoFile => write!(formatter, "Failed to read the file: there is no file"),
                 Self::Open(error) => write!(formatter, "Failed to open the file: {}", error),
                 Self::Read(error) if error.kind() == ErrorKind::InvalidData => {
                     write!(formatter, "Failed to read the file: it is not UTF-8")
@@ -1303,11 +1627,14 @@ mod write_error {
         ReadOnly,
         /// An error writing the file.
         Write(IOError),
+        /// There is no file, since the text is only kept in memory.
+        NoFile,
     }
 
     impl Display for WriteError {
         fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
             match self {
+                Self::NoFile => write!(formatter, "Failed to write the file: there is no file"),
                 Self::ReadOnly => write!(formatter, "Failed to write the file: it is read only"),
                 Self::Write(error) => write!(formatter, "Failed to write the file: {}", error),
             }
@@ -1318,7 +1645,7 @@ pub use write_error::WriteError;
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{read_to_string, remove_file, write};
+    use std::fs::{read_to_string, remove_file, rename, write};
     use std::path::PathBuf;
 
     use super::{Asked, Buffer, Scroll};
@@ -1410,6 +1737,12 @@ mod tests {
     #[test_case("ab", "Ox\x1b", "x\nab"; "open a line before the first")]
     #[test_case("abc", "l ", "a bc"; "a space")]
     #[test_case("abc", "vx", "bc"; "delete a selection")]
+    #[test_case("a (b) c", "d%", " c"; "deleting to a matching brace takes in both ends")]
+    #[test_case("a (b) c", "4ld%", "a  c"; "deleting back to a matching brace")]
+    #[test_case("a {\n}\nb", "d%", "\nb"; "deleting to a matching brace over lines")]
+    #[test_case("(a) b", "$d%x", "(a) "; "deleting with no matching brace does nothing")]
+    #[test_case("a (b) c", "y%$p", "a (b) ca (b)"; "yanking to a matching brace")]
+    #[test_case("a (b) c", "v%x", " c"; "a matching brace moves a selection")]
     #[test_case("ab\ncd\nef", "jVx", "ab\nef"; "delete a line")]
     #[test_case("ab\ncd\nef", "jjVx", "ab\ncd"; "delete the last line")]
     #[test_case("abc", "\x16x", "bc"; "delete a block")]
@@ -1568,6 +1901,20 @@ mod tests {
     #[test_case("abc\ndef", "lVj\x16x", "ac\ndf"; "switch from visual line to visual block")]
     #[test_case("abc\ndef", "\x16jlvx", "f"; "switch from visual block to visual")]
     #[test_case("ab\ncd\nef", "\x16jVx", "ef"; "switch from visual block to visual line")]
+    #[test_case("ab\ncd", ">>", "    ab\ncd"; "indent")]
+    #[test_case("a\nb\nc", "2>>", "    a\n    b\nc"; "a count indents more than one line")]
+    #[test_case("a\nb\nc", ">j", "    a\n    b\nc"; "indent down")]
+    #[test_case("a\n\nb", ">G", "    a\n\n    b"; "empty lines are not indented")]
+    #[test_case("      ab", "<<", "  ab"; "dedent")]
+    #[test_case("  ab", "<<", "ab"; "dedent as far as the indentation goes")]
+    #[test_case("\tab", "<<", "ab"; "dedent a tab")]
+    #[test_case("    a\n    b", "<j", "a\nb"; "dedent down")]
+    #[test_case("a\nb\nc", "Vj>", "    a\n    b\nc"; "indent lines")]
+    #[test_case("a\nb", "vj2>", "        a\n        b"; "a count indents a selection more than once")]
+    #[test_case("        a\n    b", "\x16j<", "    a\nb"; "dedent a block")]
+    #[test_case("a\nb", "Vj>u", "a\nb"; "undo indenting")]
+    #[test_case("a\nb", "2>>x", "    \n    b"; "indenting goes to the first non-blank")]
+    #[test_case("a\nb", "Vj>ix\x1b", "    xa\n    b"; "indenting a selection goes back to normal mode")]
     fn test_keys(contents: &str, keys: &str, expected: &str) {
         let scratch: Scratch = Scratch::new(contents);
         let mut buffer: Buffer = open(&scratch);
@@ -1677,8 +2024,10 @@ mod tests {
 
     #[test_case("lxu", Position::new(0, 1); "undo goes to where the change was")]
     #[test_case("lxhu\x12", Position::new(0, 1); "redo goes to where the change was")]
+    #[test_case("j>ju", Position::new(1, 0); "undoing an indent goes to its first line")]
+    #[test_case("j>juG\x12", Position::new(1, 0); "redoing an indent goes to its first line")]
     fn test_undo_and_redo_move_the_cursor(keys: &str, expected: Position) {
-        let scratch: Scratch = Scratch::new("abc");
+        let scratch: Scratch = Scratch::new("abc\ndef\nghi");
         let mut buffer: Buffer = open(&scratch);
 
         typed(&mut buffer, &FIRST, keys);
@@ -1845,6 +2194,13 @@ mod tests {
     #[test_case("a b a b", "/b\n/\n", Position::new(0, 6); "an empty search searches for the last")]
     #[test_case("a b a b", "/x\n", Position::new(0, 0); "a search with no hit stays put")]
     #[test_case("a b a b", "n", Position::new(0, 0); "next hit with nothing searched for stays put")]
+    #[test_case("a b a b", "$?a\n", Position::new(0, 4); "search back")]
+    #[test_case("a b a b", "?b\n", Position::new(0, 6); "search back wraps around")]
+    #[test_case("a b a b", "$?a\nn", Position::new(0, 0); "next hit of a search back is above")]
+    #[test_case("a a a", "$?a\nN", Position::new(0, 4); "previous hit of a search back is below")]
+    #[test_case("a a a", "$?a\n/\n", Position::new(0, 4); "an empty search goes down")]
+    #[test_case("a b a b", "/b\n?\x1bn", Position::new(0, 6); "a cancelled search keeps the way")]
+    #[test_case("a b a b", "?b\x7f\x7fx", Position::new(0, 0); "backspacing past the start cancels a search back")]
     fn test_searching(contents: &str, keys: &str, expected: Position) {
         let scratch: Scratch = Scratch::new(contents);
         let mut buffer: Buffer = open(&scratch);
@@ -1870,6 +2226,25 @@ mod tests {
         assert_eq!(buffer.cursor(&FIRST).unwrap().message.as_deref(), expected);
     }
 
+    #[test_case("(a)", "%", Position::new(0, 2), None; "an open brace goes to its close")]
+    #[test_case("(a)", "$%", Position::new(0, 0), None; "a close brace goes to its open")]
+    #[test_case("a [b]", "%", Position::new(0, 4), None; "the first brace after the cursor is used")]
+    #[test_case("{\n  (x)\n}", "%", Position::new(2, 0), None; "over lines")]
+    #[test_case("{\n}", "G%", Position::new(0, 0), None; "back over lines")]
+    #[test_case("((a) b)", "%", Position::new(0, 6), None; "nested braces are skipped")]
+    #[test_case("(a]", "%", Position::new(0, 0), Some("No matching brace."); "a brace with no match")]
+    #[test_case("a b", "l%", Position::new(0, 1), Some("No matching brace."); "no brace")]
+    #[test_case("(a) b", "$%", Position::new(0, 4), Some("No matching brace."); "no brace after the cursor")]
+    fn test_matching_brace(contents: &str, keys: &str, expected: Position, message: Option<&str>) {
+        let scratch: Scratch = Scratch::new(contents);
+        let mut buffer: Buffer = open(&scratch);
+
+        typed(&mut buffer, &FIRST, keys);
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, expected);
+        assert_eq!(buffer.cursor(&FIRST).unwrap().message.as_deref(), message);
+    }
+
     #[test_case("abc", "i", "x\ry", "x\nyabc"; "a carriage return is a new line")]
     #[test_case("abc", "a", "xy", "axybc"; "after the cursor")]
     #[test_case("abc", "", "xy", "abc"; "nothing is pasted outside of insert mode")]
@@ -1881,6 +2256,21 @@ mod tests {
         buffer.paste_in(&FIRST, pasted);
 
         assert_eq!(text(&buffer), expected);
+    }
+
+    #[test_case(":", "w\rq", "wq", ""; "into a command")]
+    #[test_case("/", "b\nc", "", "bc"; "into a search")]
+    fn test_pasting_into_the_status_bar(keys: &str, pasted: &str, command: &str, search: &str) {
+        let scratch: Scratch = Scratch::new("abc");
+        let mut buffer: Buffer = open(&scratch);
+        typed(&mut buffer, &FIRST, keys);
+
+        buffer.paste_in(&FIRST, pasted);
+
+        let cursor: &crate::editor::cursor::Cursor = buffer.cursor(&FIRST).unwrap();
+        assert_eq!(cursor.command, command);
+        assert_eq!(cursor.search, search);
+        assert_eq!(text(&buffer), "abc");
     }
 
     #[test]
@@ -1996,5 +2386,177 @@ mod tests {
         assert_eq!(buffer.cursor(&SECOND).unwrap().at, Position::new(6, 0));
         typed(&mut buffer, &FIRST, "u");
         assert_eq!(text(&buffer), "a\n    foo\nb\n    foo\nc");
+    }
+
+    #[test_case("a\nb\nc", "a\nb\nc"; "nothing changed")]
+    #[test_case("a\nb\nc", "a\nx\nc"; "a line in the middle changed")]
+    #[test_case("a\nb\nc", "a\nx\ny\nc"; "lines put in the middle")]
+    #[test_case("a\nb\nc", "a\nc"; "a line taken out of the middle")]
+    #[test_case("a\nb\nc", "x\na\nb\nc"; "a line put in at the start")]
+    #[test_case("a\nb\nc", "a\nb\nc\nx"; "a line put in at the end")]
+    #[test_case("a\nb\nc", "b\nc"; "the first line taken out")]
+    #[test_case("a\nb\nc", "a\nb"; "the last line taken out")]
+    #[test_case("a\nb\nc", "x"; "every line changed")]
+    #[test_case("a\nb\nc", ""; "everything taken out")]
+    #[test_case("", "a\nb"; "lines put in an empty file")]
+    #[test_case("a\na\na", "a\na"; "a line taken out of the same lines")]
+    fn test_reloading_reads_the_file(before: &str, after: &str) {
+        let scratch: Scratch = Scratch::new(before);
+        let mut buffer: Buffer = open(&scratch);
+        write(&scratch.path, after).unwrap();
+
+        typed(&mut buffer, &FIRST, ":e\n");
+
+        assert_eq!(text(&buffer), after);
+        assert!(!buffer.modified());
+    }
+
+    #[test]
+    fn test_reloading_is_refused_with_unwritten_changes() {
+        let scratch: Scratch = Scratch::new("abc");
+        let mut buffer: Buffer = open(&scratch);
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
+        typed(&mut buffer, &SECOND, "x");
+
+        typed(&mut buffer, &FIRST, ":e\n");
+
+        assert_eq!(text(&buffer), "bc");
+        assert!(buffer.modified());
+    }
+
+    #[test]
+    fn test_reloading_anyway_throws_away_every_change_and_the_history() {
+        let scratch: Scratch = Scratch::new("abc");
+        let mut buffer: Buffer = open(&scratch);
+        buffer.add(SECOND, Position::default(), CursorOwner::User);
+        typed(&mut buffer, &FIRST, "x");
+        typed(&mut buffer, &SECOND, "x");
+
+        typed(&mut buffer, &FIRST, ":e!\n");
+        assert_eq!(text(&buffer), "abc");
+        assert!(!buffer.modified());
+
+        typed(&mut buffer, &FIRST, "u");
+        typed(&mut buffer, &SECOND, "u");
+        assert_eq!(text(&buffer), "abc");
+        assert!(!buffer.modified());
+    }
+
+    #[test]
+    fn test_reloading_picks_up_a_file_moved_into_its_place() {
+        let scratch: Scratch = Scratch::new("abc");
+        let other: Scratch = Scratch::new("xyz");
+        let mut buffer: Buffer = open(&scratch);
+
+        rename(&other.path, &scratch.path).unwrap();
+        typed(&mut buffer, &FIRST, ":e\n");
+        assert_eq!(text(&buffer), "xyz");
+
+        typed(&mut buffer, &FIRST, "x:w\n");
+        assert_eq!(read_to_string(&scratch.path).unwrap(), "yz");
+    }
+
+    #[test]
+    fn test_reloading_leaves_cursors_outside_of_the_changed_lines_where_they_are() {
+        let scratch: Scratch = Scratch::new("a\nb\nc\nd\ne");
+        let mut buffer: Buffer = open(&scratch);
+        typed(&mut buffer, &FIRST, "4G");
+        buffer.add(SECOND, Position::new(3, 0), CursorOwner::User);
+        write(&scratch.path, "x\na\nc\nd\ne").unwrap();
+
+        typed(&mut buffer, &FIRST, ":e\n");
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, Position::new(3, 0));
+        assert_eq!(buffer.cursor(&SECOND).unwrap().at, Position::new(3, 0));
+    }
+
+    #[test]
+    fn test_reloading_leaves_cursors_on_the_changed_lines_as_close_to_where_they_were() {
+        let scratch: Scratch = Scratch::new("abc\ndef\nghi");
+        let mut buffer: Buffer = open(&scratch);
+        typed(&mut buffer, &FIRST, "jl");
+        buffer.add(SECOND, Position::new(1, 2), CursorOwner::User);
+        write(&scratch.path, "abc\nxy\nghi").unwrap();
+
+        typed(&mut buffer, &FIRST, ":e\n");
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().at, Position::new(1, 1));
+        assert_eq!(buffer.cursor(&SECOND).unwrap().at, Position::new(1, 1));
+    }
+
+    #[test]
+    fn test_reloading_says_how_much_was_read() {
+        let scratch: Scratch = Scratch::new("abc\n");
+        let mut buffer: Buffer = open(&scratch);
+
+        typed(&mut buffer, &FIRST, ":e\n");
+
+        assert_eq!(
+            buffer.cursor(&FIRST).unwrap().message.as_deref(),
+            Some("Reloaded file (4B)")
+        );
+    }
+
+    #[test_case("", Position::new(0, 0); "nothing")]
+    #[test_case("ab\ncd", Position::new(1, 2); "more than one line")]
+    fn test_a_prompt_starts_typing_at_the_end(text: &str, expected: Position) {
+        let buffer: Buffer = Buffer::prompt(FIRST, text);
+
+        let cursor = buffer.cursor(&FIRST).unwrap();
+        assert_eq!(cursor.mode, EditorMode::Insert);
+        assert_eq!(cursor.at, expected);
+        assert_eq!(self::text(&buffer), text);
+    }
+
+    #[test_case("", "ab\ncd\x1b\n", Some("ab\ncd"); "enter in normal mode sends")]
+    #[test_case("", "  ab  \x1b\n", Some("ab"); "what is sent is trimmed")]
+    #[test_case("xy", "\x1b\n", Some("xy"); "what was typed to start with is sent")]
+    #[test_case("", "ab\n", None; "enter in insert mode does not send")]
+    #[test_case("", "  \n\x1b\n", None; "nothing but whitespace is not sent")]
+    fn test_sending_a_prompt(text: &str, keys: &str, expected: Option<&str>) {
+        let mut buffer: Buffer = Buffer::prompt(FIRST, text);
+
+        let asked: Option<Asked> = typed(&mut buffer, &FIRST, keys);
+
+        assert_eq!(asked, expected.map(|sent| Asked::Send(sent.to_string())));
+    }
+
+    #[test]
+    fn test_sending_a_prompt_empties_it_and_starts_typing_again() {
+        let mut buffer: Buffer = Buffer::prompt(FIRST, "");
+
+        typed(&mut buffer, &FIRST, "ab\ncd\x1b\n");
+
+        let cursor = buffer.cursor(&FIRST).unwrap();
+        assert_eq!(text(&buffer), "");
+        assert_eq!(cursor.mode, EditorMode::Insert);
+        assert_eq!(cursor.at, Position::new(0, 0));
+    }
+
+    #[test]
+    fn test_what_was_sent_is_not_undone() {
+        let mut buffer: Buffer = Buffer::prompt(FIRST, "");
+
+        typed(&mut buffer, &FIRST, "ab\x1b\n\x1bu");
+
+        assert_eq!(text(&buffer), "");
+    }
+
+    #[test_case("ab\x1b:"; "a command")]
+    #[test_case("ab\x1b/"; "a search")]
+    #[test_case("ab\x1b?"; "a search up")]
+    fn test_nothing_is_typed_in_the_status_bar_of_a_prompt(keys: &str) {
+        let mut buffer: Buffer = Buffer::prompt(FIRST, "");
+
+        typed(&mut buffer, &FIRST, keys);
+
+        assert_eq!(buffer.cursor(&FIRST).unwrap().mode, EditorMode::Normal);
+    }
+
+    #[test]
+    fn test_a_prompt_is_not_written() {
+        let mut buffer: Buffer = Buffer::prompt(FIRST, "ab");
+
+        assert!(buffer.write().is_err());
     }
 }

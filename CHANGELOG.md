@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.4
+- Fix Inshie block ordering errors.
+- Add `e` and `e!` editor commands.
+- Fix pasting into the editor status bar.
+- Add indenting and dedenting editor commands.
+- Improve Inshie styling.
+- Add syntax highlighting for Markdown and Dockerfiles.
+- Add `?` editor command.
+- Add scrolling to Inshie with the mouse.
+- Fix pane state when switching windows.
+- Change `e` to return to directory it is started from.
+- Add `%` editor movement.
+- Change Inshie to use the editor instead of it's simple text input.
+- Add a tool for Inshie to be able to query the inshd database.
+
 ## 0.7.3
 - Fix handling of cursor position in terminal emulator alternative screens causing crashes.
 - Add handling of the device status report ANSI escape code in terminal panes.

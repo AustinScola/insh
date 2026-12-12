@@ -11,7 +11,7 @@ use crate::ai_streamer::{AiStreamer, Record, Streamed};
 use crate::editor::{EditorHandle, FileEdit, TextEdit};
 use crate::tools::{ToolContext, Toolbox};
 
-use ai_client::{AiClient, Effort, Message, Role, Thought, ToolDefinition};
+use ai_client::{AiClient, Block, Effort, Message, Role, ToolDefinition};
 use embedder::{Embedder, MODEL_ID};
 use insh_db::{chats, turns, DbConnPool};
 
@@ -240,8 +240,12 @@ impl Agent {
                     None
                 }
             };
-        self.messages
-            .push(Message::builder().role(Role::User).content(text).build());
+        self.messages.push(
+            Message::builder()
+                .role(Role::User)
+                .blocks(vec![Block::Text(text)])
+                .build(),
+        );
         Self::forget(&mut self.messages, MAX_CHARACTERS);
 
         let (results_tx, results_rx): (Sender<Streamed>, Receiver<Streamed>) = channel::unbounded();
@@ -355,7 +359,7 @@ impl Agent {
         while total > limit {
             let next: Option<usize> = (start + 1..messages.len()).find(|index| {
                 let message: &Message = &messages[*index];
-                message.role == Role::User && message.tool_results.is_empty()
+                message.role == Role::User && !message.has_tool_results()
             });
             match next {
                 Some(next) => {
@@ -371,30 +375,20 @@ impl Agent {
 
     /// Return about how many characters a message comes to.
     fn size(message: &Message) -> usize {
-        let thoughts: usize = message
-            .thoughts
+        return message
+            .blocks
             .iter()
-            .map(|thought| match thought {
-                Thought::Thinking { text, signature } => text.len() + signature.len(),
-                Thought::Redacted { data } => data.len(),
+            .map(|block| match block {
+                Block::Text(text) => text.len(),
+                Block::Thinking { text, signature } => text.len() + signature.len(),
+                Block::Redacted { data } => data.len(),
+                Block::ToolUse(call) => call.name.len() + call.input.to_string().len(),
+                Block::ToolResult(result) => result.content.len(),
+                Block::ServerToolUse(used) => {
+                    used.input.to_string().len() + used.result.to_string().len()
+                }
             })
             .sum();
-        let calls: usize = message
-            .tool_calls
-            .iter()
-            .map(|call| call.name.len() + call.input.to_string().len())
-            .sum();
-        let used: usize = message
-            .server_tool_uses
-            .iter()
-            .map(|used| used.input.to_string().len() + used.result.to_string().len())
-            .sum();
-        let results: usize = message
-            .tool_results
-            .iter()
-            .map(|result| result.content.len())
-            .sum();
-        return message.content.len() + thoughts + used + calls + results;
     }
 
     /// Take note of what the agent is doing.
@@ -429,20 +423,23 @@ mod tests {
     /// call to it, and never forgetting the last thing said.
     #[test]
     fn test_forget() {
-        let said = |text: &str| Message::builder().role(Role::User).content(text).build();
-        let replied = |text: &str| {
+        let text = |role: Role, text: &str| {
             Message::builder()
-                .role(Role::Assistant)
-                .content(text)
+                .role(role)
+                .blocks(vec![Block::Text(text.to_string())])
                 .build()
         };
-        let result = |text: &str| {
+        let said = |words: &str| text(Role::User, words);
+        let replied = |words: &str| text(Role::Assistant, words);
+        let result = |words: &str| {
             Message::builder()
                 .role(Role::User)
-                .tool_results(vec![ai_client::ToolResult::builder()
-                    .id("1")
-                    .content(text)
-                    .build()])
+                .blocks(vec![Block::ToolResult(
+                    ai_client::ToolResult::builder()
+                        .id("1")
+                        .content(words)
+                        .build(),
+                )])
                 .build()
         };
         let mut messages: Vec<Message> = vec![
@@ -463,11 +460,11 @@ mod tests {
                 .sum::<usize>(),
             12
         );
-        assert_eq!(messages[0].content, "eeee");
+        assert_eq!(messages[0].text(), "eeee");
 
         Agent::forget(&mut messages, 0);
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, "gggg");
+        assert_eq!(messages[0].text(), "gggg");
     }
 
     /// What a turn is told puts what was said first and the edits after.

@@ -7,6 +7,7 @@ Streams replies from an AI inference engine.
 
 mod anthropic;
 mod api;
+mod block;
 mod chunk;
 mod client;
 mod delta;
@@ -21,11 +22,12 @@ mod tool;
 mod usage;
 
 pub use api::Api;
+pub use block::Block;
 pub use chunk::Chunk;
 pub use client::{AiClient, ChatOptions};
 pub use effort::Effort;
 pub use error::ChatError;
 pub use message::{Message, Role};
 pub use stream::ChatStream;
-pub use tool::{ServerToolUse, Thought, ToolCall, ToolChoice, ToolDefinition, ToolResult};
+pub use tool::{ServerToolUse, ToolCall, ToolChoice, ToolDefinition, ToolResult};
 pub use usage::Usage;

@@ -83,23 +83,3 @@ pub struct ServerToolUse {
     /// The block which came of it, exactly as the engine sent it.
     pub result: Value,
 }
-
-/// What an inference engine thought before it answered, kept to be sent back to it.
-///
-/// Anthropic refuses a conversation in which a reply which used a tool is missing what was thought
-/// before it, and checks that it is unchanged, so it is kept exactly as it came.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum Thought {
-    /// Thinking which can be read.
-    Thinking {
-        /// What was thought.
-        text: String,
-        /// What the engine checks the thinking against.
-        signature: String,
-    },
-    /// Thinking which was encrypted before it was sent.
-    Redacted {
-        /// The encrypted thinking.
-        data: String,
-    },
-}

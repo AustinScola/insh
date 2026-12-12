@@ -160,15 +160,14 @@ impl Args {
 
     /// Return the starting terminal events.
     ///
-    /// A prompt which was passed is typed into the chat already, so the carriage return says it.
+    /// NOTE: A prompt which was passed to the chat is said by the chat itself once there is
+    /// something to say it to.
     pub fn starting_term_events(&self) -> Option<Vec<TermEvent>> {
         match &self.command {
-            Some(Command::Find { .. }) | Some(Command::Chat { prompt: Some(_) }) => {
-                Some(vec![TermEvent::KeyEvent(KeyEvent {
-                    key: Key::CarriageReturn,
-                    mods: KeyMods::NONE,
-                })])
-            }
+            Some(Command::Find { .. }) => Some(vec![TermEvent::KeyEvent(KeyEvent {
+                key: Key::CarriageReturn,
+                mods: KeyMods::NONE,
+            })]),
             _ => None,
         }
     }

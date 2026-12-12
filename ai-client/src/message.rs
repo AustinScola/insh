@@ -1,6 +1,7 @@
 //! A message in a conversation.
 
-use super::tool::{ServerToolUse, Thought, ToolCall, ToolResult};
+use super::block::Block;
+use super::tool::ToolCall;
 
 use serde::Serialize;
 use typed_builder::TypedBuilder;
@@ -20,19 +21,40 @@ pub enum Role {
 pub struct Message {
     /// Who sent the message.
     pub role: Role,
-    /// What the message says.
-    #[builder(default, setter(into))]
-    pub content: String,
-    /// What the engine thought before it said this, when it is the engine which said it.
+    /// What the message is made of, in the order it was sent.
     #[builder(default)]
-    pub thoughts: Vec<Thought>,
-    /// The tools which the engine used itself, when it is the engine which said it.
-    #[builder(default)]
-    pub server_tool_uses: Vec<ServerToolUse>,
-    /// The tools which the engine asked to use, when it is the engine which said it.
-    #[builder(default)]
-    pub tool_calls: Vec<ToolCall>,
-    /// What came of the tools which the engine asked to use in the message before this one.
-    #[builder(default)]
-    pub tool_results: Vec<ToolResult>,
+    pub blocks: Vec<Block>,
+}
+
+impl Message {
+    /// Return the text of the message.
+    pub fn text(&self) -> String {
+        let mut text: String = String::new();
+        for block in &self.blocks {
+            if let Block::Text(said) = block {
+                text.push_str(said);
+            }
+        }
+        return text;
+    }
+
+    /// Return the tools the engine asked to use.
+    pub fn tool_calls(&self) -> Vec<ToolCall> {
+        return self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolUse(call) => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+    }
+
+    /// Return whether the message is what came of tools.
+    pub fn has_tool_results(&self) -> bool {
+        return self
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::ToolResult(_)));
+    }
 }

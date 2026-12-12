@@ -35,7 +35,7 @@ const DESCRIPTION: &str = "Edit a file by pressing keys in insh's editor, which 
      The editor has the modes normal, insert, visual, visual line, visual block, command and \
      search. Normal mode has: h j k l w W b B e E 0 $ gg G (a count before G goes to that line), \
      counts, i a A o O, v V <C-v>, x, r, d<movement>, dd, y<movement>, yy, p P, u (undo), <C-r> \
-     (redo), / (search) n N. Visual modes have: movements, y, x or d, u U (case), r, p. There is \
+     (redo), / ? (search) n N. Visual modes have: movements, y, x or d, u U (case), r, p. There is \
      no c, no s and no . (repeat). Commands: :w (write), :q, :q!, :wq. There is no :<number>; go \
      to a line with <number>G. A command which is not one stops the keys, and the rest of them are \
      not pressed.\n\

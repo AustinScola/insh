@@ -60,7 +60,7 @@ impl Iterator for ChatStream {
                 self.reply.add(&delta);
 
                 match delta {
-                    Delta::Text(text) => return Some(Ok(Chunk::Text(text))),
+                    Delta::Text { text, .. } => return Some(Ok(Chunk::Text(text))),
                     Delta::Thinking { text, .. } => return Some(Ok(Chunk::Thinking(text))),
                     Delta::Usage(usage) => {
                         self.usage.merge(&usage);
